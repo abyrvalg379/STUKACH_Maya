@@ -5,7 +5,8 @@ STUKACH Maya Installer — drag & drop into Maya viewport or run from Script Edi
 What it does:
   1. Copies MAYA_STUKACH/ to Maya scripts directory
   2. Copies stukachDrawOverride.mll to Maya plug-ins directory
-  3. Adds STUKACH shelf button
+  3. Adds STUKACH shelf button (+ shelf guard in userSetup.py: the button
+     is auto-restored at every Maya start if the shelf loses it)
   4. Installs numpy/scipy if missing (optional)
 """
 from __future__ import annotations
@@ -176,6 +177,69 @@ def _add_shelf_button():
         command=cmd,
         sourceType="python",
     )
+    return cmd
+
+
+_GUARD_BEGIN = "# >>> STUKACH shelf guard >>>"
+_GUARD_END = "# <<< STUKACH shelf guard <<<"
+
+# Блок, вшиваемый в userSetup.py: при каждом старте Maya пересоздаёт кнопку
+# STUKACH, если шельф её потерял (Maya переписывает shelf_Custom.mel при
+# закрытии из памяти сессии). Повторная установка заменяет блок по маркерам,
+# существующая кнопка не дублируется.
+_GUARD_TEMPLATE = _GUARD_BEGIN + """
+def _stukach_shelf_guard():
+    import os
+    import maya.cmds as cmds
+    try:
+        if not cmds.shelfLayout("Custom", exists=True):
+            cmds.shelfLayout("Custom", parent="ShelfLayout")
+        for btn in (cmds.shelfLayout("Custom", query=True, childArray=True) or []):
+            if (cmds.shelfButton(btn, exists=True)
+                    and cmds.shelfButton(btn, query=True, label=True) == "STUKACH"):
+                return
+        base = cmds.internalVar(userScriptDir=True).rstrip("/")
+        icon = "stukach_shelf_logo.png"
+        if not os.path.exists(os.path.join(os.path.dirname(base), "prefs", "icons", icon)):
+            icon = "commandButton.png"
+        cmd = %s
+        cmds.shelfButton(parent="Custom", label="STUKACH",
+                         annotation="STUKACH v1.3.0 — mesh validation (hot-reload)",
+                         image=icon, image1=icon, command=cmd, sourceType="python")
+    except Exception:
+        pass
+
+try:
+    import maya.utils
+    maya.utils.executeDeferred(_stukach_shelf_guard)
+except Exception:
+    pass
+""" + _GUARD_END
+
+
+def _patch_user_setup(cmd, results):
+    """Вшить shelf-guard в userSetup.py (замена блока по маркерам)."""
+    us_path = os.path.join(_SCRIPTS_DIR, "userSetup.py")
+    guard = _GUARD_TEMPLATE % repr(cmd)
+    try:
+        if os.path.exists(us_path):
+            with open(us_path, "r", encoding="utf-8") as f:
+                src = f.read()
+        else:
+            src = ""
+        start = src.find(_GUARD_BEGIN)
+        if start != -1 and src.find(_GUARD_END, start) != -1:
+            end = src.find(_GUARD_END, start)
+            src = src[:start] + guard + src[end + len(_GUARD_END):]
+        elif src:
+            src = src.rstrip() + "\n\n\n" + guard
+        else:
+            src = guard + "\n"
+        with open(us_path, "w", encoding="utf-8") as f:
+            f.write(src)
+        results.append("userSetup.py: shelf guard installed")
+    except Exception as e:
+        results.append("userSetup.py: FAILED — %s" % e)
 
 
 def install():
@@ -215,8 +279,11 @@ def install():
         results.append("Shelf icon: NOT FOUND at %s (button uses stock icon)" % _SHELF_ICON_SRC)
 
     # 4. Add shelf button
-    _add_shelf_button()
+    cmd = _add_shelf_button()
     results.append("Shelf button: added to Custom shelf")
+
+    # 4b. Patch userSetup.py — shelf guard (авто-рестарт кнопки при каждом старте Maya)
+    _patch_user_setup(cmd, results)
 
     # 5. Install deps
     if _install_deps():
