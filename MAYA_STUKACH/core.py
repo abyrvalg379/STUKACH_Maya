@@ -563,14 +563,30 @@ class MatAssignment(BaseCheck):
 class DuplicateVerts(SnapshotCheck):
     """Overlapping vertices within 0.01 mm — would merge on Merge by Distance.
 
-    scipy.spatial.cKDTree over the snapshot points (the Maya equivalent of
-    bmesh.ops.find_doubles). A vertex is flagged when another vertex sits
-    within _MERGE_DIST of it."""
+    The core checks snapshot points, which are in object-local space (Maya's
+    MFnMesh.getPoints(), converted from cm to scene units). Convert the
+    world-space 0.01 mm gate into local units by the object's world scale:
+    FBX-imported meshes often carry scale 100 (tiny local mm-like coords), so
+    an unscaled local threshold flagged almost every vertex as a duplicate.
+    """
     severity = "BLOCKER"
-    _MERGE_DIST = 1e-5   # 0.01 mm — only truly coincident verts
+    _MERGE_DIST = 1e-5   # 0.01 mm in scene/world units
 
     def run_snapshot(self, snap):
-        _absorb(self, snap, _core.topology.check_duplicate_verts(snap, self._MERGE_DIST))
+        scale = 1.0
+        try:
+            m = snap.world_matrix
+            if m and len(m) >= 16:
+                sx = math.sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8])
+                sy = math.sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9])
+                sz = math.sqrt(m[2] * m[2] + m[6] * m[6] + m[10] * m[10])
+                scale = max(sx, sy, sz)
+        except Exception:
+            scale = 1.0
+        if not (scale > 1e-12) or not math.isfinite(scale):
+            scale = 1.0
+        _absorb(self, snap, _core.topology.check_duplicate_verts(
+            snap, self._MERGE_DIST / scale))
 
 
 # ─── TOPOLOGY: face_aspect_ratio ─────────────────────────────────────────────
