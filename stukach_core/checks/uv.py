@@ -12,12 +12,127 @@ from typing import List, Optional
 from ..model import MeshSnapshot, Finding
 
 
+def _uv_islands_numpy(snap: MeshSnapshot, precision: int = 6):
+    """Vectorized island labelling: rounded-UV edge keys + min-label
+    propagation, no per-corner Python loops (the reference dict/union-find
+    path stays as a fallback)."""
+    import numpy as np
+    face_uvs = snap.face_uvs
+    n = len(face_uvs)
+    if n == 0 or all(uvs is None for uvs in face_uvs):
+        return None
+    fv = snap.face_verts
+    if not fv:
+        return None
+    npts = max(1, len(snap.points))
+    n_common = min(n, len(fv))
+    arity = np.fromiter((len(v) for v in fv[:n_common]),
+                        dtype=np.int64, count=n_common)
+    has = np.fromiter((uvs is not None for uvs in face_uvs[:n_common]),
+                      dtype=bool, count=n_common)
+
+    faces_parts, keys_parts = [], []
+    for na in np.unique(arity[has]):
+        ids = np.nonzero((arity == na) & has)[0]
+        if not ids.size:
+            continue
+        idx = np.fromiter((v for fi in ids for v in fv[fi]),
+                          dtype=np.int64, count=ids.size * na).reshape(ids.size, na)
+        flat = np.fromiter((x for fi in ids for x in face_uvs[fi]),
+                           dtype=np.float64, count=ids.size * 2 * na)
+        uv = flat.reshape(ids.size, na, 2)
+        r = np.round(uv, precision)
+        r = np.where(r == 0.0, 0.0, r)
+        bits = r.view(np.int64)
+        ub = bits[..., 0]
+        vb = bits[..., 1]
+        nxt = np.roll(idx, -1, axis=1)
+        swap = idx >= nxt
+        un = np.roll(ub, -1, axis=1)
+        vn = np.roll(vb, -1, axis=1)
+        ka_u = np.where(swap, un, ub)
+        ka_v = np.where(swap, vn, vb)
+        kb_u = np.where(swap, ub, un)
+        kb_v = np.where(swap, vb, vn)
+        ek = np.minimum(idx, nxt) * npts + np.maximum(idx, nxt)
+        faces_parts.append(np.repeat(ids, na))
+        keys_parts.append(np.stack([ek.ravel(), ka_u.ravel(), ka_v.ravel(),
+                                    kb_u.ravel(), kb_v.ravel()], axis=1))
+
+    if not faces_parts:
+        return None
+    faces = np.concatenate(faces_parts)
+    keys = np.concatenate(keys_parts, axis=0)
+
+    _uniq, inv, cnt = np.unique(keys, axis=0, return_inverse=True,
+                                return_counts=True)
+    inv = np.asarray(inv).ravel()
+    multi = cnt[inv] > 1
+    if multi.any():
+        g = inv[multi]
+        f = faces[multi]
+        order = np.argsort(g, kind="stable")
+        g = g[order]
+        f = f[order]
+        uniq_g, first = np.unique(g, return_index=True)
+        grp_first = np.repeat(f[first], cnt[uniq_g])
+        u, v = f, grp_first
+        keep = u != v
+        u, v = u[keep], v[keep]
+        parent = np.arange(n)
+        for _ in range(1024):
+            pu = parent[u]
+            pv = parent[v]
+            m = np.minimum(pu, pv)
+            if np.array_equal(pu, m) and np.array_equal(pv, m):
+                break
+            np.minimum.at(parent, u, m)
+            np.minimum.at(parent, v, m)
+            parent = parent[parent]
+        labels = parent
+    else:
+        labels = np.arange(n)
+
+    out = np.full(n, -1, dtype=np.int64)
+    uv_faces = np.zeros(n, dtype=bool)
+    uv_faces[:n_common] = has
+    lab = labels[uv_faces]
+    if lab.size:
+        _uniq_lab, comp = np.unique(lab, return_inverse=True)
+        out[uv_faces] = np.asarray(comp).ravel()
+    return out.tolist()
+
+
 def uv_islands(snap: MeshSnapshot, precision: int = 6) -> Optional[List[int]]:
     """UV-island id per face (union-find), or None without an active UV set.
 
     Loop order follows the face contour: corner i's UV neighbours are
     corners (i-1, i+1) of the same face, so loop indices are derived from
+    the per-face flat uv tuples.  numpy label propagation with the reference
+    implementation as a fallback."""
+    if precision == 6:
+        cached = getattr(snap, "_uv_islands", None)
+        if cached is not None:
+            return cached
+    try:
+        out = _uv_islands_numpy(snap, precision)
+    except Exception:
+        out = _uv_islands_ref(snap, precision)
+    if precision == 6:
+        snap._uv_islands = out
+    return out
+
+
+def _uv_islands_ref(snap: MeshSnapshot, precision: int = 6) -> Optional[List[int]]:
+    """UV-island id per face (union-find), or None without an active UV set.
+
+    Loop order follows the face contour: corner i's UV neighbours are
+    corners (i-1, i+1) of the same face, so loop indices are derived from
     the per-face flat uv tuples."""
+    if precision == 6:
+        cached = getattr(snap, '_uv_islands', None)
+        if cached is not None:
+            return cached
     face_uvs = snap.face_uvs
     if not face_uvs or all(uvs is None for uvs in face_uvs):
         return None
@@ -80,6 +195,8 @@ def uv_islands(snap: MeshSnapshot, precision: int = 6) -> Optional[List[int]]:
         if r not in roots:
             roots[r] = len(roots)
         out[pi] = roots[r]
+    if precision == 6:
+        snap._uv_islands = out
     return out
 
 
@@ -238,6 +355,83 @@ def _uv_tris_truly_overlap(t1, t2) -> bool:
     return False
 
 
+def _uv_grid_pairs(aabbs, tri_poly, tri_island, grid_size: int = 128):
+    """Vectorized 2D spatial-hash broad phase.
+
+    Same contract as _uv_grid_candidates: (i, j) with i < j, different
+    polygons and — when islands are given — different islands.  Returns None
+    when the candidate volume is pathological (caller falls back)."""
+    import numpy as np
+    a = np.asarray(aabbs, dtype=np.float64)
+    n = int(a.shape[0])
+    if n == 0:
+        return []
+    u_lo = float(a[:, 0].min())
+    v_lo = float(a[:, 1].min())
+    u_hi = float(a[:, 2].max())
+    v_hi = float(a[:, 3].max())
+    span_u = u_hi - u_lo
+    span_v = v_hi - v_lo
+    poly = np.asarray(tri_poly)
+    isl = np.asarray(tri_island) if len(tri_island) else None
+    if span_u < 1e-12 or span_v < 1e-12:
+        ii, jj = np.triu_indices(n, 1)
+        keep = poly[ii] != poly[jj]
+        if isl is not None:
+            keep &= isl[ii] != isl[jj]
+        return list(zip(ii[keep].tolist(), jj[keep].tolist()))
+    inv_u = (grid_size - 1) / span_u
+    inv_v = (grid_size - 1) / span_v
+    gx0 = np.floor((a[:, 0] - u_lo) * inv_u).astype(np.int64)
+    gx1 = np.floor((a[:, 2] - u_lo) * inv_u).astype(np.int64)
+    gy0 = np.floor((a[:, 1] - v_lo) * inv_v).astype(np.int64)
+    gy1 = np.floor((a[:, 3] - v_lo) * inv_v).astype(np.int64)
+    nx = gx1 - gx0 + 1
+    ny = gy1 - gy0 + 1
+    cnt = nx * ny
+    tot = int(cnt.sum())
+    if tot <= 0:
+        return []
+    if tot > 20_000_000:
+        return None
+    tri = np.repeat(np.arange(n, dtype=np.int64), cnt)
+    starts = np.cumsum(cnt) - cnt
+    offs = np.arange(tot, dtype=np.int64) - np.repeat(starts, cnt)
+    ny_e = np.repeat(ny, cnt)
+    dy = offs % ny_e
+    dx = offs // ny_e
+    gx = np.repeat(gx0, cnt) + dx
+    gy = np.repeat(gy0, cnt) + dy
+    cell = gx * int(grid_size) + gy
+    order = np.argsort(cell, kind="stable")
+    tri = tri[order]
+    cell = cell[order]
+    _uniq, starts_c, counts_c = np.unique(cell, return_index=True,
+                                          return_counts=True)
+    local = np.arange(tri.size, dtype=np.int64) - np.repeat(starts_c, counts_c)
+    remaining = np.repeat(counts_c, counts_c) - local - 1
+    total = int(remaining.sum())
+    if total <= 0:
+        return []
+    if total > 20_000_000:
+        return None
+    src = np.repeat(np.arange(tri.size, dtype=np.int64), remaining)
+    st = np.cumsum(remaining) - remaining
+    k = np.arange(total, dtype=np.int64) - np.repeat(st, remaining)
+    dst = src + 1 + k
+    i = tri[src]
+    j = tri[dst]
+    lo = np.minimum(i, j)
+    hi = np.maximum(i, j)
+    pair = np.unique(lo * n + hi)
+    lo = pair // n
+    hi = pair % n
+    keep = poly[lo] != poly[hi]
+    if isl is not None:
+        keep &= isl[lo] != isl[hi]
+    return list(zip(lo[keep].tolist(), hi[keep].tolist()))
+
+
 def _uv_grid_candidates(aabbs, tri_poly, tri_island, grid_size: int = 128):
     """2D spatial-hash broad-phase over pre-computed AABB lists.
 
@@ -329,7 +523,10 @@ def check_uv_overlap(snap: MeshSnapshot, max_tris: int = 80_000,
         tri_isl.append(p2i[fi])
 
     flagged_polys = set()
-    for i, j in _uv_grid_candidates(aabbs, tri_poly, tri_isl, grid_size):
+    pairs = _uv_grid_pairs(aabbs, tri_poly, tri_isl, grid_size)
+    if pairs is None:
+        pairs = _uv_grid_candidates(aabbs, tri_poly, tri_isl, grid_size)
+    for i, j in pairs:
         umin_i, vmin_i, umax_i, vmax_i = aabbs[i]
         umin_j, vmin_j, umax_j, vmax_j = aabbs[j]
         if (umax_i < umin_j or umax_j < umin_i
@@ -352,46 +549,60 @@ def check_uv_stretch(snap: MeshSnapshot, threshold: float = 0.5) -> Optional[Fin
 
     3-D angles are measured in LOCAL space (the addon compares me.vertices
     coords, not world positions); degenerate corners (zero-length edges in
-    3-D or UV) are skipped, not flagged."""
-    from math import acos, sqrt
-    pts = snap.points
-    bad: List[tuple] = []
-    for fi, verts in enumerate(snap.face_verts):
-        uvs = snap.face_uvs[fi] if fi < len(snap.face_uvs) else None
-        if uvs is None:
+    3-D or UV) are skipped, not flagged.  Vectorized per arity group."""
+    import numpy as np
+    nf = len(snap.face_verts)
+    if not nf:
+        return None
+    P = np.asarray(snap.points, dtype=np.float64)
+    if P.size == 0:
+        return None
+    face_uvs = snap.face_uvs
+    n_common = min(nf, len(face_uvs))
+    arity = np.fromiter((len(v) for v in snap.face_verts[:n_common]),
+                        dtype=np.int64, count=n_common)
+    has = np.fromiter((uvs is not None for uvs in face_uvs[:n_common]),
+                      dtype=bool, count=n_common)
+
+    bad = []
+    for n in np.unique(arity[has]):
+        if n < 1:
             continue
-        nv = len(verts)
-        stretched = False
-        for i in range(nv):
-            j = (i + 1) % nv
-            k = (i - 1) % nv
-            p0 = pts[verts[i]]
-            e0 = (pts[verts[j]][0] - p0[0], pts[verts[j]][1] - p0[1],
-                  pts[verts[j]][2] - p0[2])
-            e1 = (pts[verts[k]][0] - p0[0], pts[verts[k]][1] - p0[1],
-                  pts[verts[k]][2] - p0[2])
-            m0 = sqrt(e0[0] * e0[0] + e0[1] * e0[1] + e0[2] * e0[2])
-            m1 = sqrt(e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2])
-            if m0 <= 1e-10 or m1 <= 1e-10:
-                continue
-            cos3 = (e0[0] * e1[0] + e0[1] * e1[1] + e0[2] * e1[2]) / (m0 * m1)
-            cos3 = 1.0 if cos3 > 1.0 else (-1.0 if cos3 < -1.0 else cos3)
-            u0 = (uvs[i * 2], uvs[i * 2 + 1])
-            au = (uvs[j * 2] - u0[0], uvs[j * 2 + 1] - u0[1])
-            av = (uvs[k * 2] - u0[0], uvs[k * 2 + 1] - u0[1])
-            ma = sqrt(au[0] * au[0] + au[1] * au[1])
-            mb = sqrt(av[0] * av[0] + av[1] * av[1])
-            if ma <= 1e-10 or mb <= 1e-10:
-                continue
-            cosu = (au[0] * av[0] + au[1] * av[1]) / (ma * mb)
-            cosu = 1.0 if cosu > 1.0 else (-1.0 if cosu < -1.0 else cosu)
-            if abs(acos(cos3) - acos(cosu)) > threshold:
-                stretched = True
-                break
-        if stretched:
-            bad.append(("face", fi))
+        ids = np.nonzero((arity == n) & has)[0]
+        if not ids.size:
+            continue
+        idx = np.fromiter((v for fi in ids for v in snap.face_verts[fi]),
+                          dtype=np.int64, count=ids.size * n).reshape(ids.size, n)
+        flat = np.fromiter((x for fi in ids for x in face_uvs[fi]),
+                           dtype=np.float64, count=ids.size * 2 * n)
+        uv = flat.reshape(ids.size, n, 2)
+        poly = P[idx]
+        nxt = np.roll(poly, -1, axis=1)
+        prv = np.roll(poly, 1, axis=1)
+        e0 = nxt - poly
+        e1 = prv - poly
+        m0 = np.sqrt((e0 ** 2).sum(axis=2))
+        m1 = np.sqrt((e1 ** 2).sum(axis=2))
+        uvn = np.roll(uv, -1, axis=1)
+        uvp = np.roll(uv, 1, axis=1)
+        au = uvn - uv
+        av = uvp - uv
+        ma = np.sqrt((au ** 2).sum(axis=2))
+        mb = np.sqrt((av ** 2).sum(axis=2))
+        ok = (m0 > 1e-10) & (m1 > 1e-10) & (ma > 1e-10) & (mb > 1e-10)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cos3 = (e0 * e1).sum(axis=2) / (m0 * m1)
+            cosu = (au * av).sum(axis=2) / (ma * mb)
+        ang3 = np.arccos(np.clip(cos3, -1.0, 1.0))
+        angu = np.arccos(np.clip(cosu, -1.0, 1.0))
+        stretch = ok & (np.abs(ang3 - angu) > threshold)
+        flagged = stretch.any(axis=1)
+        for r in np.nonzero(flagged)[0]:
+            bad.append(("face", int(ids[r])))
+
     if not bad:
         return None
+    bad.sort(key=lambda item: item[1])
     return Finding("uv_stretch", "WARNING", len(bad), bad)
 
 
@@ -404,54 +615,63 @@ def check_uv_texel_density(snap: MeshSnapshot, tex_size: int = 2048,
 
     count is 0 unless a *target_td* is set — then 1 when the deviation
     exceeds *tolerance* (fraction).  The Finding is returned even when clean
-    so direct callers can read the density from ``metric``."""
-    from math import sqrt
+    so direct callers can read the density from ``metric``.  Vectorized per
+    arity group."""
+    import numpy as np
     wm = snap.world_matrix
     if len(wm) >= 11:
-        m00, m01, m02 = wm[0], wm[1], wm[2]
-        m10, m11, m12 = wm[4], wm[5], wm[6]
-        m20, m21, m22 = wm[8], wm[9], wm[10]
+        M = np.array([[wm[0], wm[1], wm[2]],
+                      [wm[4], wm[5], wm[6]],
+                      [wm[8], wm[9], wm[10]]], dtype=np.float64)
     else:
-        m00 = m11 = m22 = 1.0
-        m01 = m02 = m10 = m12 = m20 = m21 = 0.0
+        M = np.eye(3)
+
+    nf = len(snap.face_verts)
+    if not nf:
+        return None
+    P = np.asarray(snap.points, dtype=np.float64)
+    if P.size == 0:
+        return None
+    face_uvs = snap.face_uvs
+    n_common = min(nf, len(face_uvs))
+    arity = np.fromiter((len(v) for v in snap.face_verts[:n_common]),
+                        dtype=np.int64, count=n_common)
+    has = np.fromiter((uvs is not None for uvs in face_uvs[:n_common]),
+                      dtype=bool, count=n_common)
 
     uv_area = 0.0
     world_area = 0.0
-    pts = snap.points
-    for fi, verts in enumerate(snap.face_verts):
-        uvs = snap.face_uvs[fi] if fi < len(snap.face_uvs) else None
-        if uvs is None:
+    for n in np.unique(arity[has]):
+        if n < 3:
             continue
-        nv = len(verts)
-        p0 = pts[verts[0]]
-        for i in range(1, nv - 1):
-            uv_ax = uvs[i * 2] - uvs[0]
-            uv_ay = uvs[i * 2 + 1] - uvs[1]
-            uv_bx = uvs[(i + 1) * 2] - uvs[0]
-            uv_by = uvs[(i + 1) * 2 + 1] - uvs[1]
-            uv_area += abs(uv_ax * uv_by - uv_ay * uv_bx) * 0.5
+        ids = np.nonzero((arity == n) & has)[0]
+        if not ids.size:
+            continue
+        idx = np.fromiter((v for fi in ids for v in snap.face_verts[fi]),
+                          dtype=np.int64, count=ids.size * n).reshape(ids.size, n)
+        flat = np.fromiter((x for fi in ids for x in face_uvs[fi]),
+                           dtype=np.float64, count=ids.size * 2 * n)
+        uv = flat.reshape(ids.size, n, 2)
+        poly = P[idx]
+        p0 = poly[:, 0:1, :]
+        p1 = poly[:, 1:n - 1, :]
+        p2 = poly[:, 2:, :]
+        u0 = uv[:, 0:1, :]
+        ua = uv[:, 1:n - 1, :] - u0
+        ub = uv[:, 2:, :] - u0
+        uv_area += float(np.abs(ua[..., 0] * ub[..., 1]
+                                - ua[..., 1] * ub[..., 0]).sum() * 0.5)
 
-            p1 = pts[verts[i]]
-            p2 = pts[verts[(i + 1) % nv]]
-            ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-            bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-            # edges through the world 3x3 (translation is irrelevant for area)
-            e1 = (ax * m00 + ay * m01 + az * m02,
-                  ax * m10 + ay * m11 + az * m12,
-                  ax * m20 + ay * m21 + az * m22)
-            e2 = (bx * m00 + by * m01 + bz * m02,
-                  bx * m10 + by * m11 + bz * m12,
-                  bx * m20 + by * m21 + bz * m22)
-            cx = e1[1] * e2[2] - e1[2] * e2[1]
-            cy = e1[2] * e2[0] - e1[0] * e2[2]
-            cz = e1[0] * e2[1] - e1[1] * e2[0]
-            world_area += sqrt(cx * cx + cy * cy + cz * cz) * 0.5
+        e1 = (p1 - p0) @ M.T
+        e2 = (p2 - p0) @ M.T
+        cr = np.cross(e1, e2)
+        world_area += float(np.sqrt((cr ** 2).sum(axis=2)).sum() * 0.5)
 
     if world_area < 1e-10 or uv_area < 1e-10:
         return None
 
     scale = unit_scale if unit_scale > 1e-10 else 1.0
-    density = (tex_size * sqrt(uv_area)) / (sqrt(world_area) * 100.0 * scale)
+    density = (tex_size * np.sqrt(uv_area)) / (np.sqrt(world_area) * 100.0 * scale)
 
     count = 0
     if target_td > 0.0:
@@ -557,10 +777,16 @@ def _island_uv_points(snap: MeshSnapshot, max_polys: int, max_uv_verts: int):
     Returns ("too_many_polys", None) over the poly guard, (None, None) when
     the snapshot has no usable UVs or exceeds max_uv_verts."""
     from math import floor, isfinite
+    key = (max_polys, max_uv_verts)
+    cached = getattr(snap, "_pad_islands", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
     p2i = uv_islands(snap)
     if p2i is None or not snap.face_verts:
+        snap._pad_islands = (key, (None, None))
         return None, None
     if len(snap.face_verts) > max_polys:
+        snap._pad_islands = (key, ("too_many_polys", None))
         return "too_many_polys", None
     n_islands = max(p2i) + 1
     island_uvs = [[] for _ in range(n_islands)]
@@ -580,16 +806,89 @@ def _island_uv_points(snap: MeshSnapshot, max_polys: int, max_uv_verts: int):
             votes = island_votes[isl]
             votes[tile] = votes.get(tile, 0) + 1
     if total == 0 or total > max_uv_verts:
+        snap._pad_islands = (key, (None, None))
         return None, None
     island_tile = [max(v, key=v.get) if v else (0, 0) for v in island_votes]
     pts = [p for p in island_uvs if p]
     tiles = [t for p, t in zip(island_uvs, island_tile) if p]
+    snap._pad_islands = (key, (pts, tiles))
     return pts, tiles
+
+
+def _tile_shell_flags(u, v, isl, inv, shell_thr, compute_min,
+                      chunk_pairs=1_500_000):
+    """Vectorized shell-to-shell pass for one UDIM tile.
+
+    u, v — every island corner on the tile, isl — island index per corner.
+    Returns (bad island mask, min cross-island distance² or inf).  Mirrors the
+    reference loop: 27-cell neighbourhood, same-island excluded, both sides
+    of a violating pair are marked."""
+    import numpy as np
+    n = int(u.size)
+    bad = np.zeros((int(isl.max()) + 1) if n else 0, dtype=bool)
+    if n == 0:
+        return bad, float("inf")
+    # Identical corners repeat across faces of the same island; a pair inside
+    # one island never counts, so de-duplicating on (island, u, v) removes the
+    # quadratic noise without changing distances to other islands.
+    if n > 1:
+        rows = np.stack([isl, u.view(np.int64), v.view(np.int64)], axis=1)
+        _uniq, first = np.unique(rows, axis=0, return_index=True)
+        if first.size < n:
+            u = u[first]
+            v = v[first]
+            isl = isl[first]
+            n = int(u.size)
+    thr2 = shell_thr * shell_thr
+    cx = np.floor(u * inv).astype(np.int64)
+    cy = np.floor(v * inv).astype(np.int64)
+    off = np.int64(1 << 20)
+    span = np.int64(1 << 21)
+    keys = (cx + off) * span + (cy + off)
+    order = np.argsort(keys, kind="stable")
+    sk = keys[order]
+    su = u[order]
+    sv = v[order]
+    sis = isl[order]
+
+    min_d2 = float("inf")
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            q = keys + np.int64(dx * span + dy)
+            lo = np.searchsorted(sk, q, side="left")
+            hi = np.searchsorted(sk, q, side="right")
+            cnt = hi - lo
+            if not int(cnt.sum()):
+                continue
+            step = max(1, min(4096, int(chunk_pairs // max(1, int(cnt.max())))))
+            for s0 in range(0, n, step):
+                s1 = min(n, s0 + step)
+                c = cnt[s0:s1]
+                tot = int(c.sum())
+                if not tot:
+                    continue
+                st = np.cumsum(c) - c
+                offs = np.arange(tot, dtype=np.int64) - np.repeat(st, c)
+                j = np.repeat(lo[s0:s1], c) + offs
+                i = np.repeat(np.arange(s0, s1, dtype=np.int64), c)
+                d2 = (u[i] - su[j]) ** 2 + (v[i] - sv[j]) ** 2
+                same = isl[i] == sis[j]
+                viol = (~same) & (d2 < thr2)
+                if viol.any():
+                    np.logical_or.at(bad, isl[i[viol]], True)
+                    np.logical_or.at(bad, sis[j[viol]], True)
+                if compute_min:
+                    cross = ~same
+                    if cross.any():
+                        m = float(d2[cross].min())
+                        if m < min_d2:
+                            min_d2 = m
+    return bad, min_d2
 
 
 def check_uv_padding_scene(snaps, tex_size: int = 4096, shell_px: int = 16,
                            tile_px: int = 8, max_polys: int = 50_000,
-                           max_uv_verts: int = 200_000):
+                           max_uv_verts: int = 200_000, islands=None):
     """Cross-object UV padding over a batch of snapshots (scene scope).
 
     Returns (findings, tile_stats):
@@ -598,12 +897,21 @@ def check_uv_padding_scene(snaps, tex_size: int = 4096, shell_px: int = 16,
       tile_stats — {tile: {n_islands, n_objects, min_border_px,
         min_shell_px, bad_shell, bad_tile}} for panel rendering.
     Snapshots without usable UVs (or over the guards) simply don't
-    participate."""
+    participate.  The per-tile pass is numpy: sorted cell keys + searchsorted
+    neighbour queries (the z_fighting 0.13.0 recipe) instead of a per-corner
+    Python loop."""
     import math
+    import numpy as np
     findings = {}
     participants = {}   # owner → (island_points, island_tiles)
     for owner, snap in snaps.items():
-        pts, tiles = _island_uv_points(snap, max_polys, max_uv_verts)
+        if islands is not None and owner in islands:
+            # pre-extracted corners (incremental run): same contract as
+            # _island_uv_points — ("too_many_polys", None), (None, None) or
+            # (points, tiles)
+            pts, tiles = islands[owner]
+        else:
+            pts, tiles = _island_uv_points(snap, max_polys, max_uv_verts)
         if pts == "too_many_polys":
             findings[owner] = Finding(
                 "uv_padding", "INFO", 0, owner=owner,
@@ -619,7 +927,6 @@ def check_uv_padding_scene(snaps, tex_size: int = 4096, shell_px: int = 16,
     shell_thr = shell_px / tex_size
     tile_thr = tile_px / tex_size
     inv = 1.0 / max(shell_thr, 1e-9)
-    fl = math.floor
 
     # Step 1: group (owner, local island idx) by UDIM tile
     tile_islands = {}
@@ -637,76 +944,67 @@ def check_uv_padding_scene(snaps, tex_size: int = 4096, shell_px: int = 16,
     for tile, refs in tile_islands.items():
         tu, tv = tile
 
-        # spatial hash over all island corners on this tile
-        grid_v = {}
-        for owner, idx in refs:
-            for u, v in participants[owner][0][idx]:
-                key = (int(fl(u * inv)), int(fl(v * inv)))
-                grid_v.setdefault(key, []).append((owner, idx, u, v))
+        u_parts, v_parts, isl_parts = [], [], []
+        for local, (owner, idx) in enumerate(refs):
+            arr = np.asarray(participants[owner][0][idx], dtype=np.float64)
+            u_parts.append(arr[:, 0])
+            v_parts.append(arr[:, 1])
+            isl_parts.append(np.full(arr.shape[0], local, dtype=np.int64))
+        if u_parts:
+            u = np.concatenate(u_parts)
+            v = np.concatenate(v_parts)
+            isl = np.concatenate(isl_parts)
+        else:
+            u = v = np.empty(0)
+            isl = np.empty(0, dtype=np.int64)
 
         has_multi = len(refs) > 1 or (
             len(refs) == 1 and len(participants[refs[0][0]][0]) > 1)
-
-        # shell-to-shell: grid broad-phase + exact distance, min tracking
-        shell_thr_sq = shell_thr * shell_thr
-        total_v = sum(len(participants[owner][0][idx]) for owner, idx in refs)
+        total_v = int(u.size)
         compute_min = has_multi and total_v <= _SHELL_MIN_VERTS_GUARD
-        min_d2 = float("inf")
 
-        if has_multi:
-            for owner_a, idx_a in refs:
-                already_viol = idx_a in bad_shell_map[owner_a]
-                if already_viol and not compute_min:
-                    continue
-                for ua, va in participants[owner_a][0][idx_a]:
-                    gx, gy = int(fl(ua * inv)), int(fl(va * inv))
-                    found_viol = False
-                    for dx in (-1, 0, 1):
-                        for dy in (-1, 0, 1):
-                            cell = grid_v.get((gx + dx, gy + dy))
-                            if not cell:
-                                continue
-                            for owner_b, idx_b, ub, vb in cell:
-                                if owner_a == owner_b and idx_a == idx_b:
-                                    continue   # same island
-                                d2 = (ua - ub) ** 2 + (va - vb) ** 2
-                                if compute_min and d2 < min_d2:
-                                    min_d2 = d2
-                                if not already_viol and d2 < shell_thr_sq:
-                                    bad_shell_map[owner_a].add(idx_a)
-                                    bad_shell_map[owner_b].add(idx_b)
-                                    already_viol = True
-                                    if not compute_min:
-                                        found_viol = True
-                                        break
-                            if found_viol:
-                                break
-                        if found_viol:
-                            break
-                    if found_viol:
-                        break
+        # shell-to-shell: vectorized broad phase + exact distance
+        min_d2 = float("inf")
+        if has_multi and total_v:
+            bad_local, min_d2 = _tile_shell_flags(
+                u, v, isl, inv, shell_thr, compute_min)
+            for local in np.nonzero(bad_local)[0]:
+                owner, idx = refs[int(local)]
+                bad_shell_map[owner].add(idx)
 
         tile_min_shell_px = (math.sqrt(min_d2) * tex_size
                              if compute_min and min_d2 < float("inf")
                              else None)
 
-        # tile-border + min-distance tracking (no early break — min wanted)
+        # tile-border: min distance to the tile edge + violation marks
         min_bd_uv = 1.0
-        for owner, idx in refs:
-            violated = idx in bad_tile_map[owner]
-            for u, v in participants[owner][0][idx]:
-                uf, vf = u - tu, v - tv
-                du = uf if uf < 0.5 else 1.0 - uf
-                dv = vf if vf < 0.5 else 1.0 - vf
-                d = du if du < dv else dv
-                if d < min_bd_uv:
-                    min_bd_uv = d
-                d_px = d * tex_size
-                if d_px < owner_min_border[owner]:
-                    owner_min_border[owner] = d_px
-                if not violated and (du < tile_thr or dv < tile_thr):
+        if total_v:
+            uf = u - tu
+            vf = v - tv
+            du = np.where(uf < 0.5, uf, 1.0 - uf)
+            dv = np.where(vf < 0.5, vf, 1.0 - vf)
+            d = np.minimum(du, dv)
+            min_bd_uv = float(d.min())
+            d_px = d * tex_size
+
+            owner_ids = np.empty(total_v, dtype=np.int64)
+            owner_index = {}
+            for local, (owner, _idx) in enumerate(refs):
+                owner_ids[isl == local] = owner_index.setdefault(
+                    owner, len(owner_index))
+            owner_mins = np.full(len(owner_index), np.inf)
+            np.minimum.at(owner_mins, owner_ids, d_px)
+            for owner, oid in owner_index.items():
+                if owner_mins[oid] < owner_min_border[owner]:
+                    owner_min_border[owner] = float(owner_mins[oid])
+
+            near = (du < tile_thr) | (dv < tile_thr)
+            if near.any():
+                bad_tile_local = np.zeros(len(refs), dtype=bool)
+                np.logical_or.at(bad_tile_local, isl, near)
+                for local in np.nonzero(bad_tile_local)[0]:
+                    owner, idx = refs[int(local)]
                     bad_tile_map[owner].add(idx)
-                    violated = True
 
         tile_min_border[tile] = min_bd_uv * tex_size
         tile_min_shell[tile] = tile_min_shell_px
@@ -761,10 +1059,11 @@ def check_uv_padding_scene(snaps, tex_size: int = 4096, shell_px: int = 16,
 
 def check_uv_padding_batch(snaps, tex_size: int = 4096, shell_px: int = 16,
                            tile_px: int = 8, max_polys: int = 50_000,
-                           max_uv_verts: int = 200_000):
-    """UV islands closer than shell_px to another island, or tile_px to a
+                           max_uv_verts: int = 200_000, islands=None):
+    """UV islands closer than shell_px to another island, or tile_px to the
     UDIM tile border (scene scope: one evaluation over a snapshot batch,
-    findings carry owner)."""
+    findings carry owner).  *islands* may carry pre-extracted corners per
+    owner — see :func:`check_uv_padding_scene`."""
     findings, _ = check_uv_padding_scene(snaps, tex_size, shell_px, tile_px,
-                                         max_polys, max_uv_verts)
+                                         max_polys, max_uv_verts, islands)
     return [f for f in findings.values() if f.count > 0]
