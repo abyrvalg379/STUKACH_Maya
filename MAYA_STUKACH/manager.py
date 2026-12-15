@@ -25,6 +25,7 @@ from . import __version__ as _VERSION
 from . import core as _core
 from . import overlay as _overlay
 from . import sanitizer as _sanitizer
+from . import uv_padding_scene as _padding_scene
 from .snapshot import build_snapshot, build_scene_ctx
 
 # Single source of truth for the panel header, reports and debug info
@@ -278,6 +279,7 @@ class MayaCheck:
     _job_ids: List[int] = []
     _running: bool = False
     _ui_callback = None   # callable() -> triggers UI refresh
+    _uv_padding_tile_stats: dict = {}   # last cross-object padding tile stats
 
     # ── public API ────────────────────────────────────────────────────────────
 
@@ -461,6 +463,9 @@ class MayaCheck:
     # ── presets (persist in scene via cmds.fileInfo) ──────────────────────────
 
     _PRESET_PREFIX = "stukach_preset_"
+    _PRESET_ACTIVE_OV = "stukachPresetActive"
+    _DEFAULT_PRESET_OV = "stukachDefaultPreset"
+    _default_preset_asked: set = set()
 
     @classmethod
     def list_presets(cls) -> List[str]:
@@ -474,34 +479,196 @@ class MayaCheck:
         return sorted(names)
 
     @classmethod
-    def save_preset(cls, name: str) -> None:
-        """Save the current enabled-check set under `name` (overwrites existing)."""
+    def _preset_payload(cls, name: str):
         import json
-        payload = json.dumps({k: bool(v) for k, v in cls._enabled_checks.items()})
+        info = cmds.fileInfo(cls._PRESET_PREFIX + name, query=True)
+        if not info:
+            return None
+        raw = info[0].replace('\\"', '"')
+        try:
+            return json.loads(raw)
+        except Exception:
+            return None
+
+    @classmethod
+    def save_preset(cls, name: str) -> None:
+        """Save the current enabled-check set + naming policy under `name`."""
+        import json
+        naming = {}
+        try:
+            policy = _core.NamingPolicy
+            naming = {
+                "prefix": policy.get_prefix(),
+                "suffix": policy.get_suffix(),
+                "col_prefix": policy.get_col_prefix(),
+                "col_suffix": policy.get_col_suffix(),
+            }
+        except Exception:
+            pass
+        payload = json.dumps({
+            "checks": {k: bool(v) for k, v in cls._enabled_checks.items()},
+            "naming": naming,
+        })
         cmds.fileInfo(cls._PRESET_PREFIX + name, payload)
+        cls.set_active_preset(name)
 
     @classmethod
     def load_preset(cls, name: str) -> bool:
         """Load a preset by name. Returns False if not found."""
         import json
-        info = cmds.fileInfo(cls._PRESET_PREFIX + name, query=True)
-        if not info:
+        state = cls._preset_payload(name)
+        if state is None:
+            # tolerate non-JSON fileInfo payloads left by older builds
+            info = cmds.fileInfo(cls._PRESET_PREFIX + name, query=True)
+            if not info:
+                return False
+            raw = info[0].replace('\\"', '"')
+            try:
+                state = json.loads(raw)
+            except Exception:
+                return False
+        if not isinstance(state, dict):
             return False
-        # fileInfo escapes quotes when stored (\"), so unescape before JSON parse
-        raw = info[0].replace('\\"', '"')
-        try:
-            state = json.loads(raw)
-        except Exception:
+        checks = state.get("checks", state)
+        if not isinstance(checks, dict):
             return False
-        # Apply to all checks: missing keys default to False
-        cls.set_checks({k: bool(state.get(k, False)) for k in _core.CHECK_TYPES})
+        cls.set_checks({k: bool(checks.get(k, False)) for k in _core.CHECK_TYPES})
+        naming = state.get("naming")
+        if isinstance(naming, dict):
+            try:
+                policy = _core.NamingPolicy
+                if "prefix" in naming:
+                    policy.set_prefix(str(naming.get("prefix", "")))
+                if "suffix" in naming:
+                    policy.set_suffix(str(naming.get("suffix", "")))
+                if "col_prefix" in naming:
+                    policy.set_col_prefix(str(naming.get("col_prefix", "")))
+                if "col_suffix" in naming:
+                    policy.set_col_suffix(str(naming.get("col_suffix", "")))
+            except Exception:
+                pass
+        cls.set_active_preset(name)
         return True
 
     @classmethod
     def delete_preset(cls, name: str) -> None:
-        # cmds.fileInfo has no remove flag — use MEL which supports -remove
+        # cmds.fileInfo has no remove flag вЂ” use MEL which supports -remove
         import maya.mel as mel
         mel.eval(f'fileInfo -remove "{cls._PRESET_PREFIX}{name}"')
+        if cls.active_preset() == name:
+            cls.set_active_preset("")
+        if cls.default_preset() == name:
+            cls.set_default_preset("")
+
+    @classmethod
+    def active_preset(cls) -> str:
+        try:
+            return str(cmds.optionVar(query=cls._PRESET_ACTIVE_OV) or "")
+        except Exception:
+            return ""
+
+    @classmethod
+    def set_active_preset(cls, name: str) -> None:
+        name = (name or "").strip()
+        try:
+            if name:
+                cmds.optionVar(sv=(cls._PRESET_ACTIVE_OV, name))
+            elif cmds.optionVar(exists=cls._PRESET_ACTIVE_OV):
+                cmds.optionVar(remove=cls._PRESET_ACTIVE_OV)
+        except Exception:
+            pass
+
+    @classmethod
+    def default_preset(cls) -> str:
+        try:
+            return str(cmds.optionVar(query=cls._DEFAULT_PRESET_OV) or "")
+        except Exception:
+            return ""
+
+    @classmethod
+    def set_default_preset(cls, name: str) -> None:
+        name = (name or "").strip()
+        try:
+            if name:
+                cmds.optionVar(sv=(cls._DEFAULT_PRESET_OV, name))
+                if name not in cls.list_presets():
+                    # default may be defined by another scene/import; keep name
+                    pass
+            elif cmds.optionVar(exists=cls._DEFAULT_PRESET_OV):
+                cmds.optionVar(remove=cls._DEFAULT_PRESET_OV)
+        except Exception:
+            pass
+
+    @classmethod
+    def toggle_default_preset(cls) -> bool:
+        name = cls.active_preset()
+        if not name:
+            return False
+        if cls.default_preset() == name:
+            cls.set_default_preset("")
+            return False
+        cls.set_default_preset(name)
+        return True
+
+    @classmethod
+    def take_default_preset_prompt(cls) -> str:
+        """One-time prompt name for the current scene ('' = no prompt)."""
+        name = cls.default_preset()
+        if not name or name not in cls.list_presets():
+            return ""
+        try:
+            key = cmds.file(query=True, sceneName=True) or "untitled"
+        except Exception:
+            key = "untitled"
+        if key in cls._default_preset_asked:
+            return ""
+        cls._default_preset_asked.add(key)
+        return name
+
+    @classmethod
+    def export_preset(cls, name: str, path: str) -> bool:
+        import json, os
+        state = cls._preset_payload(name)
+        if state is None:
+            return False
+        if not isinstance(state, dict):
+            return False
+        data = dict(state)
+        data["name"] = name
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def import_preset(cls, path: str) -> str:
+        import json, os
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        checks = data.get("checks", data)
+        if not isinstance(checks, dict):
+            return ""
+        name = str(data.get("name") or os.path.splitext(os.path.basename(path))[0]).strip()
+        if not name:
+            return ""
+        store = {
+            "checks": {k: bool(checks.get(k, False)) for k in _core.CHECK_TYPES},
+            "naming": data.get("naming", {}) if isinstance(data.get("naming"), dict) else {},
+        }
+        try:
+            cmds.fileInfo(cls._PRESET_PREFIX + name,
+                          json.dumps(store, ensure_ascii=False))
+        except Exception:
+            return ""
+        cls.set_active_preset(name)
+        return name
 
     @classmethod
     def set_active_check(cls, check_key: Optional[str]) -> None:
@@ -605,10 +772,52 @@ class MayaCheck:
         cls._notify_ui()
 
     @classmethod
+    def _run_global_uv_padding(cls) -> None:
+        """Cross-object uv_padding after the per-object pass.
+
+        Collects snapshots of every tracked object with uv_padding enabled,
+        runs the core scene rule once, and writes each object's finding back
+        into its UVPadding checker (UI/overlay contract unchanged)."""
+        if not cls._running or not cls._enabled_checks.get("uv_padding"):
+            cls._uv_padding_tile_stats = {}
+            return
+        targets = []
+        snaps = {}
+        for transform, mco in cls.objects.items():
+            if not mco.enabled.get("uv_padding", False):
+                continue
+            checker = mco.checkers.get("uv_padding")
+            if checker is None:
+                continue
+            snap = mco.snapshot
+            if snap is None:
+                checker.reset()
+                continue
+            targets.append((transform, checker))
+            snaps[transform] = snap
+        if not targets:
+            cls._uv_padding_tile_stats = {}
+            return
+        try:
+            findings, stats = _padding_scene.run_scene_padding(snaps)
+        except Exception as e:
+            alog("Global UV padding error: %s" % e)
+            cls._uv_padding_tile_stats = {}
+            for _t, checker in targets:
+                checker.reset()
+            return
+        cls._uv_padding_tile_stats = dict(stats or {})
+        _padding_scene.apply_padding_findings(
+            targets, snaps, findings,
+            lambda checker, snap, finding: checker.write_finding(snap, finding),
+        )
+
+    @classmethod
     def run_object(cls, transform: str) -> None:
         mco = cls.objects.get(transform)
         if mco:
             mco.run_enabled()
+            cls._run_global_uv_padding()
             _overlay.update(cls.objects)
             cls._notify_ui()
 
@@ -634,6 +843,8 @@ class MayaCheck:
             dt = time.time() - t1
             if dt > 1.0:
                 alog("slow object %.1fs: %s" % (dt, t))
+        if not cls._val_queue:
+            cls._run_global_uv_padding()
         _overlay.update(cls.objects)
         cls._notify_ui()
         return not cls._val_queue

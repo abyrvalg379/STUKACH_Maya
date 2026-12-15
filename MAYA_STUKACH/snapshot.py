@@ -22,6 +22,29 @@ import maya.cmds as cmds
 from stukach_core.model import MeshSnapshot  # the DCC-free core model
 
 
+# MFnMesh.getPoints() and the translation column of cmds.xform(matrix=True,
+# ws=True) are in Maya's internal centimetres regardless of the scene linear
+# unit. The core snapshot contract is in scene units (Blender world units), so
+# divide by this factor before filling points/world_matrix.
+_SCENE_UNIT_CM = {
+    "m": 100.0, "meter": 100.0, "meters": 100.0,
+    "cm": 1.0, "centimeter": 1.0, "centimeters": 1.0,
+    "mm": 0.1, "millimeter": 0.1, "millimeters": 0.1,
+    "in": 2.54, "inch": 2.54, "inches": 2.54,
+    "ft": 30.48, "foot": 30.48, "feet": 30.48,
+    "yd": 91.44, "yard": 91.44, "yards": 91.44,
+}
+
+
+def _internal_cm_per_scene_unit() -> float:
+    """How many Maya internal centimetres make one scene linear unit."""
+    try:
+        linear = cmds.currentUnit(query=True, linear=True, fullName=True)
+        return _SCENE_UNIT_CM.get(str(linear).lower(), 1.0)
+    except Exception:
+        return 1.0
+
+
 def build_snapshot(dag_path: om.MDagPath, transform: str,
                    want_area: bool = True, want_lamina: bool = True,
                    want_starlike: bool = True, want_uvs: bool = True) -> MeshSnapshot:
@@ -61,9 +84,10 @@ def build_snapshot(dag_path: om.MDagPath, transform: str,
             face_uvs.append(None)
         face_it.next()
 
-    # ── points (for zero-length edges) ─────────────────────────────────────────
+    # ── points (for zero-length edges, world-space checks, texel density) ───────
+    unit_cm = _internal_cm_per_scene_unit()
     pts = mesh.getPoints()
-    points = [(pts[i].x, pts[i].y, pts[i].z) for i in range(len(pts))]
+    points = [(p.x / unit_cm, p.y / unit_cm, p.z / unit_cm) for p in pts]
 
     # ── pass 2: edges (pairs, smooth, connected faces) ─────────────────────────
     edges: List[Tuple[int, int]] = []
@@ -99,9 +123,9 @@ def build_snapshot(dag_path: om.MDagPath, transform: str,
     # rule (origin_at_zero, uncentered_pivots, z_fighting_inter, texel
     # density) reads a zeroed translation and a transposed rotation
     m = cmds.xform(transform, q=True, matrix=True, ws=True)
-    mat = (m[0], m[1], m[2], m[12],
-           m[4], m[5], m[6], m[13],
-           m[8], m[9], m[10], m[14],
+    mat = (m[0], m[1], m[2], m[12] / unit_cm,
+           m[4], m[5], m[6], m[13] / unit_cm,
+           m[8], m[9], m[10], m[14] / unit_cm,
            0.0, 0.0, 0.0, 1.0)
     rp = cmds.xform(transform, q=True, rotatePivot=True, ws=True)
 

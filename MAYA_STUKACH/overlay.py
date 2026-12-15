@@ -232,10 +232,13 @@ def _vp2_update(objects: Dict[str, object], active_check: Optional[str] = None) 
     # own panel color (single-color-per-node architecture; a shared
     # locator forced one color over all rules)
     face_rules = ("ngons", "zero_area", "lamina", "z_fighting", "starlike",
-                  "triangles", "missing_uvs", "uv_overlap",
-                  "uv_udim_bounds", "uv_material_udim", "uv_micro_shell")
-    edge_rules = ("non_manifold", "boundary_edges", "zero_length_edges")
-    point_rules = ("duplicate_verts", "isolated_verts", "poles")
+                  "triangles", "missing_uvs", "face_aspect_ratio",
+                  "uv_overlap", "uv_udim_bounds", "uv_material_udim",
+                  "uv_micro_shell", "uv_stretch", "uv_padding")
+    edge_rules = ("non_manifold", "boundary_edges", "zero_length_edges",
+                  "hard_edges")
+    point_rules = ("duplicate_verts", "isolated_verts", "poles",
+                   "symmetry_x", "symmetry_y", "symmetry_z")
 
     def _rule_components(checker):
         faces, edges, verts = [], [], []

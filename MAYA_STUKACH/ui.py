@@ -183,6 +183,64 @@ _CHECK_DISPLAY_NAMES = {
     "uncentered_pivots": "Uncentered Pivots", "parent_geometry": "Parent Geometry",
 }
 
+CHECK_DESCRIPTIONS = {
+    "triangles": "Triangular faces — midpoly workflow tolerates them; critical in deform zones and under subdivision.",
+    "ngons": "Faces with 5+ edges — unpredictable renderer triangulation, normal artifacts on hard surfaces.",
+    "non_manifold": "Edges with other than 2 adjacent faces (T-junctions, wire edges) — breaks booleans, sims and export.",
+    "zero_area": "Degenerate faces with near-zero area — NaN normals, broken UVs. Caused by boolean, knife, merge.",
+    "poles": "Interior vertices with non-standard edge count (3, 5, more) — affects subdivision and skinning, often intentional.",
+    "isolated_verts": "Vertices not connected to any edge.",
+    "boundary_edges": "Open mesh borders (edges with exactly one adjacent face).",
+    "duplicate_verts": "Overlapping vertices within 0.01 mm — would merge on Merge by Distance.",
+    "face_aspect_ratio": "Quads whose aspect ratio exceeds the threshold (default 6:1) — stretching artifacts under subdivision.",
+    "z_fighting": "Coplanar face overlap within the mesh and between tracked objects.",
+    "non_applied_transform": "Non-zero object rotation — changes normal directions on export, breaks physics and bone orientation.",
+    "scale": "Scale other than 1.0 on any axis — distorts simulations, skeleton deformation and texel density.",
+    "construction_history": "Object still carries construction history (must be deleted for publish).",
+    "origin_at_zero": "Object pivot point is not at world origin (0, 0, 0).",
+    "symmetry_x": "Vertices without a mirror pair across the X axis.",
+    "symmetry_y": "Vertices without a mirror pair across the Y axis.",
+    "symmetry_z": "Vertices without a mirror pair across the Z axis.",
+    "uv_single_set": "Mesh must have exactly one UV set.",
+    "uv_udim_ready": "All UV coordinates must be in [0..10] x [0..10] UDIM range.",
+    "uv_udim_bounds": "UV islands crossing UDIM tile boundaries — cannot assign a correct UDIM texture.",
+    "uv_material_udim": "Each UDIM tile must contain shells from one material only — one UDIM, one material group.",
+    "uv_overlap": "Overlapping UV islands — identical texels for different polygons, impossible to bake unique textures.",
+    "uv_stretch": "Faces where the UV-space angle deviates from the 3D angle — texture distortion.",
+    "uv_texel_density": "Texel density in px/cm shown as metric; becomes a control only when a target TD is set.",
+    "uv_micro_shell": "UV islands too small for texturing (below area threshold) — waste atlas space, blurry texels.",
+    "uv_padding": "UV shells closer than the padding threshold — bleeding during mip-mapping; evaluated across all objects per UDIM tile.",
+    "obj_naming": "Object names against the naming policy: default names, numbering, case, prefix/suffix rules.",
+    "col_naming": "Namespaces and display layer names against the naming conventions.",
+    "mat_numbering": "Material names must not contain auto-numbering (.001, .002 ...).",
+    "mat_suffix": "Material names must end with the _mat suffix.",
+    "mat_assignment": "Empty material slots (slot exists, no material) — black geometry in render.",
+    "missing_textures": "Detect missing texture files referenced in material networks.",
+    "unused_data": "Empty vertex groups and leftover custom mesh attributes.",
+    "hard_edges": "Edges with a steep dihedral angle that are not marked hard — smooth shading artifacts.",
+    "lamina": "Zero-thickness faces folded onto themselves — break booleans, subdivision and export.",
+    "zero_length_edges": "Edges of near-zero length — degenerate geometry from merges and booleans.",
+    "starlike": "Non-starlike faces — self-intersecting outline or centroid cannot see the whole boundary.",
+    "missing_uvs": "Faces with no UV mapping at all — unpacked geometry, broken texel lookups in bake.",
+    "duplicated_names": "Short names used by more than one node in the scene (FBX/AYON killers).",
+    "shape_names": "Shape node must be named '<transform>Shape'.",
+    "trailing_numbers": "Transform name ends with digits (pCube1-style leftovers).",
+    "uncentered_pivots": "Pivot is further than 5% of the bbox diagonal from the bbox center — rotates around a wrong point.",
+    "parent_geometry": "Mesh parented under another mesh — breaks export hierarchies.",
+}
+
+
+def _check_description(key: str) -> str:
+    return CHECK_DESCRIPTIONS.get(key, "")
+
+
+def _check_category_name(key: str) -> str:
+    for cat, keys in _core.CHECK_CATEGORIES.items():
+        if key in keys:
+            return cat.title()
+    return ""
+
+
 _YELLOW_THRESHOLDS = {"triangles": 50, "ngons": 10, "poles": 20}
 
 # metric_text longer than this renders on its own full-width row
@@ -336,12 +394,15 @@ class _CheckGridRow(QtWidgets.QWidget):
         layout.setSpacing(_px(4))
 
         self._toggle = QtWidgets.QCheckBox()
-        self._toggle.setToolTip("Shift+click to isolate this check")
+        desc = _check_description(key)
+        self._toggle.setToolTip(
+            "Shift+click to isolate this check" + ("\n" + desc if desc else ""))
         self._toggle.stateChanged.connect(self._on_toggle)
         layout.addWidget(self._toggle)
 
         self._name_label = QtWidgets.QLabel(
             _CHECK_DISPLAY_NAMES.get(key, key.replace("_", " ").title()))
+        self._name_label.setToolTip(desc)
         layout.addWidget(self._name_label, stretch=1)
 
         self._swatch = _Swatch(key, _CHECK_SWATCH.get(key, "#808080"), self)
@@ -387,6 +448,8 @@ class _CategoryBox(QtWidgets.QFrame):
         self._category = category
         self._keys = keys
         self._open = False   # collapsed by default (user preference)
+        self._filter = ""
+        self._visible_count = len(keys)
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(_px(6), _px(4), _px(6), _px(6))
@@ -411,6 +474,13 @@ class _CategoryBox(QtWidgets.QFrame):
             "color: #c8c8c8; font-size: %dpx; font-weight: bold;" % _FONT_PX)
         header.addWidget(title)
         header.addStretch()
+
+        self._count_lbl = QtWidgets.QLabel("")
+        self._count_lbl.setStyleSheet(
+            "color: #d86868; font-size: %dpx; font-weight: bold;"
+            % max(1, _FONT_PX - 1))
+        self._count_lbl.setToolTip("Total active issues in this category")
+        header.addWidget(self._count_lbl)
 
         self._fix_btn = QtWidgets.QPushButton("Fix")
         self._fix_btn.setFixedHeight(_BTN_H_SM)
@@ -505,6 +575,12 @@ class _CategoryBox(QtWidgets.QFrame):
         self._uv_names_summary.setStyleSheet(
             "color: #909090; font-size: %dpx;" % max(1, _FONT_PX - 1))
         outer.addWidget(self._uv_names_summary)
+        self._uv_padding_stats_label = QtWidgets.QLabel("Padding tiles: -")
+        self._uv_padding_stats_label.setStyleSheet(
+            "color: #909090; font-size: %dpx;" % max(1, _FONT_PX - 1))
+        self._uv_padding_stats_label.setToolTip(
+            "Per-UDIM UV padding statistics from the cross-object pass")
+        outer.addWidget(self._uv_padding_stats_label)
         lay = QtWidgets.QHBoxLayout()
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(_px(3))
@@ -625,10 +701,39 @@ class _CategoryBox(QtWidgets.QFrame):
                 pass
         if not names:
             self._uv_names_summary.setText("UV Sets: -")
+        else:
+            self._uv_names_summary.setText(
+                "UV Sets: " + " · ".join("%s x%d" % (n, c)
+                                         for n, c in names.most_common(4)))
+        stats = getattr(mc, "_uv_padding_tile_stats", {}) or {}
+        if not stats:
+            self._uv_padding_stats_label.setText("Padding tiles: -")
+            self._uv_padding_stats_label.setToolTip(
+                "Run uv_padding to see per-UDIM tile statistics")
             return
-        self._uv_names_summary.setText(
-            "UV Sets: " + " · ".join("%s x%d" % (n, c)
-                                     for n, c in names.most_common(4)))
+        bad_tiles = sum(
+            1 for st in stats.values()
+            if int(st.get("bad_shell", 0) or 0) or int(st.get("bad_tile", 0) or 0))
+        self._uv_padding_stats_label.setText(
+            "Padding tiles: %d (bad %d)" % (len(stats), bad_tiles))
+        lines = []
+        try:
+            for (tu, tv), st in sorted(
+                    stats.items(), key=lambda kv: 1001 + kv[0][0] + kv[0][1] * 10):
+                udim = 1001 + int(tu) + int(tv) * 10
+                ms = st.get("min_shell_px")
+                shell = "%.2f" % ms if ms is not None else "OK/<..."
+                lines.append(
+                    "UDIM %d: %d isl / %d obj, shell %s px, border %.2f px, "
+                    "bad shell %d, bad border %d" % (
+                        udim, int(st.get("n_islands", 0)),
+                        int(st.get("n_objects", 0)), shell,
+                        float(st.get("min_border_px", 0.0) or 0.0),
+                        int(st.get("bad_shell", 0) or 0),
+                        int(st.get("bad_tile", 0) or 0)))
+        except Exception:
+            lines = []
+        self._uv_padding_stats_label.setToolTip("\n".join(lines) or "UV padding stats")
 
     def _build_check_naming_btn(self, parent) -> QtWidgets.QWidget:
         b = QtWidgets.QPushButton("Check Naming")
@@ -650,32 +755,38 @@ class _CategoryBox(QtWidgets.QFrame):
 
     def _on_collapse(self) -> None:
         self._open = not self._open
-        self._content.setVisible(self._open)
-        self._collapse_btn.setText("▾" if self._open else "▸")
+        self._content.setVisible(self._open or bool(self._filter))
+        self._collapse_btn.setText("в–ѕ" if (self._open or self._filter) else "в–ё")
 
     def set_open(self, open_: bool) -> None:
         if self._open != open_:
             self._on_collapse()
+
+    def set_filter(self, text: str) -> None:
+        new = (text or "").strip().lower()
+        if new != self._filter:
+            self._filter = new
+            self.refresh()
 
     def _on_cat_toggle(self, state: int) -> None:
         enabled = (int(state) == 2)
         _manager.MayaCheck.enable_by_category(self._category, enabled)
 
     def refresh(self) -> None:
-        any_on = any(_manager.MayaCheck._enabled_checks.get(k, False)
-                     for k in self._keys)
+        mc = _manager.MayaCheck
+        any_on = any(mc._enabled_checks.get(k, False) for k in self._keys)
         self._cat_toggle.blockSignals(True)
         self._cat_toggle.setChecked(any_on)
         self._cat_toggle.blockSignals(False)
 
-        # UV set names summary
+        # UV set names summary + padding tile stats
         if self._category == "UV":
             try:
                 self._refresh_uv_names_summary()
             except Exception:
                 pass
 
-        # Inline naming fields — sync from NamingPolicy
+        # Inline naming fields вЂ” sync from NamingPolicy
         if self._category == "NAMING":
             policy = _core.NamingPolicy
             for getter, edit in self._naming_edits.items():
@@ -685,39 +796,62 @@ class _CategoryBox(QtWidgets.QFrame):
                     edit.setText(val)
                 edit.blockSignals(False)
 
-        # Category Fix button — some fixable check has issues on some object
+        coord = mc.coordinator_mode
+        info_keys = {k for k in self._keys
+                     if coord and _core.CHECK_SEVERITIES.get(k) == "INFO"}
+        visible = []
+        for k in self._keys:
+            if k in info_keys:
+                continue
+            if self._filter:
+                label = _CHECK_DISPLAY_NAMES.get(k, k.replace("_", " ").title()).lower()
+                if self._filter not in label and self._filter not in k.lower():
+                    continue
+            visible.append(k)
+        self._visible_count = len(visible)
+
+        # Category issue counter (visible while collapsed too)
+        total_issues = 0
+        for k in visible:
+            if not mc._enabled_checks.get(k, False):
+                continue
+            for mco in mc.objects.values():
+                checker = mco.checkers.get(k)
+                if checker is not None:
+                    total_issues += int(checker.count)
+        self._count_lbl.setText(str(total_issues) if total_issues else "")
+        self._count_lbl.setStyleSheet(
+            ("color: #d86868; font-size: %dpx; font-weight: bold;"
+             if total_issues else "color: #909090; font-size: %dpx;")
+            % max(1, _FONT_PX - 1))
+
+        # Category Fix button вЂ” some fixable check has issues on some object
         cat_has_fix = any(
-            k in _FIXABLE and _manager.MayaCheck._enabled_checks.get(k, False)
+            k in _FIXABLE and mc._enabled_checks.get(k, False)
             and any(mco.checkers.get(k) and mco.checkers[k].count > 0
-                    for mco in _manager.MayaCheck.objects.values())
-            for k in self._keys)
+                    for mco in mc.objects.values())
+            for k in visible)
         self._fix_btn.setVisible(cat_has_fix and not _coordinator_lock())
 
-        coord = _manager.MayaCheck.coordinator_mode
-        # Hide INFO rows in coordinator mode (Blender hides INFO entirely)
-        info_keys = set()
-        if coord:
-            for k in self._keys:
-                if _core.CHECK_SEVERITIES.get(k) == "INFO":
-                    info_keys.add(k)
-        # Re-flow grid so hiding INFO rows doesn't leave empty cells
-        visible = [k for k in self._keys if k not in info_keys]
+        grid = self._content.layout()
+        for key, row in self._rows.items():
+            if key not in visible:
+                row.setVisible(False)
         base_row = self._naming_base
         for i, key in enumerate(visible):
             row = self._rows[key]
-            grid = self._content.layout()
             grid.removeWidget(row)
-            r = base_row + i // 2
-            c = i % 2
-            grid.addWidget(row, r, c)
+            grid.addWidget(row, base_row + i // 2, i % 2)
             row.setVisible(True)
             row.refresh()
-        for key in info_keys:
-            self._rows[key].setVisible(False)
         if not visible:
             self._content.setVisible(False)
-        elif self._open:
-            self._content.setVisible(True)
+            self.setVisible(False)
+            return
+        self.setVisible(True)
+        self._content.setVisible(self._open or bool(self._filter))
+        self._collapse_btn.setText(
+            "в–ѕ" if (self._open or bool(self._filter)) else "в–ё")
 
     @undo_decorator
     def _on_fix_category(self) -> None:
@@ -768,11 +902,15 @@ class _DetailCheckRow(QtWidgets.QWidget):
         self._ign_btn.clicked.connect(self._on_ignore)
         self._fix_btn = _mini("Fix", "Auto-fix this issue")
         self._fix_btn.clicked.connect(self._on_fix)
+        self._help_btn = _mini("?", "About this check")
+        self._help_btn.clicked.connect(self._on_help)
 
     def refresh(self, mco: "_manager.MayaCheckObject") -> bool:
         """Show only hot rows (issues + ignored). Returns True if visible."""
         checker = mco.checkers.get(self._key)
         enabled = mco.enabled.get(self._key, False)
+        desc = _check_description(self._key)
+        self._help_btn.setToolTip(desc or "About this check")
         if not enabled or checker is None:
             self.setVisible(False)
             return False
@@ -848,6 +986,15 @@ class _DetailCheckRow(QtWidgets.QWidget):
         transform = self._find_transform()
         if transform:
             _manager.MayaCheck.toggle_ignore(transform, self._key)
+
+    def _on_help(self) -> None:
+        name = _CHECK_DISPLAY_NAMES.get(self._key, self._key)
+        sev = _core.CHECK_SEVERITIES.get(self._key, "WARNING")
+        cat = _check_category_name(self._key)
+        desc = _check_description(self._key) or "(no description yet)"
+        QtWidgets.QMessageBox.information(
+            self, "About This Check",
+            "%s\n%s%s\n\n%s" % (name, sev, (" · " + cat) if cat else "", desc))
 
     @undo_decorator
     def _on_fix(self) -> None:
@@ -1116,6 +1263,8 @@ class StukachPanel(QtWidgets.QWidget):
 
         self._obj_rows: Dict[str, _ObjectRow] = {}
         self._filter_text = ""
+        self._obj_check_filter = ""
+        self._check_filter_text = ""
         self._issues_only = True   # issues-only by default (user request)
 
         self._build_ui()
@@ -1353,6 +1502,23 @@ class StukachPanel(QtWidgets.QWidget):
             "color: #c8c8c8; font-size: %dpx; font-weight: bold;" % _FONT_PX)
         cont_layout.addWidget(checks_lbl)
 
+        search_row = QtWidgets.QHBoxLayout()
+        search_row.setSpacing(_px(3))
+        self._check_search_edit = QtWidgets.QLineEdit()
+        self._check_search_edit.setPlaceholderText("Search checks")
+        self._check_search_edit.setFixedHeight(_BTN_H)
+        self._check_search_edit.setClearButtonEnabled(True)
+        self._check_search_edit.setToolTip(
+            "Filter checks across categories by name (case-insensitive)")
+        self._check_search_edit.textChanged.connect(self._on_check_filter_changed)
+        search_row.addWidget(self._check_search_edit, stretch=1)
+        cont_layout.addLayout(search_row)
+        self._no_checks_label = QtWidgets.QLabel("No matching checks")
+        self._no_checks_label.setStyleSheet(
+            "color: #909090; font-size: %dpx; font-style: italic;" % _FONT_PX)
+        self._no_checks_label.setVisible(False)
+        cont_layout.addWidget(self._no_checks_label)
+
         self._checks_layout = cont_layout
         self._category_boxes: Dict[str, _CategoryBox] = {}
         for cat, keys in _core.CHECK_CATEGORIES.items():
@@ -1391,6 +1557,25 @@ class StukachPanel(QtWidgets.QWidget):
         self._preset_del_btn.setToolTip("Delete selected preset")
         self._preset_del_btn.clicked.connect(self._on_preset_delete)
         presets_row.addWidget(self._preset_del_btn)
+        self._preset_default_btn = QtWidgets.QPushButton("\u2606")
+        self._preset_default_btn.setFixedSize(_px(22), _px(20))
+        self._preset_default_btn.setStyleSheet(small_qss)
+        self._preset_default_btn.setToolTip(
+            "Mark the active preset as the default one")
+        self._preset_default_btn.clicked.connect(self._on_preset_toggle_default)
+        presets_row.addWidget(self._preset_default_btn)
+        self._preset_export_btn = QtWidgets.QPushButton("Exp")
+        self._preset_export_btn.setFixedSize(_px(28), _px(20))
+        self._preset_export_btn.setStyleSheet(small_qss)
+        self._preset_export_btn.setToolTip("Export a preset to a JSON file")
+        self._preset_export_btn.clicked.connect(self._on_preset_export)
+        presets_row.addWidget(self._preset_export_btn)
+        self._preset_import_btn = QtWidgets.QPushButton("Imp")
+        self._preset_import_btn.setFixedSize(_px(28), _px(20))
+        self._preset_import_btn.setStyleSheet(small_qss)
+        self._preset_import_btn.setToolTip("Import a preset from a JSON file")
+        self._preset_import_btn.clicked.connect(self._on_preset_import)
+        presets_row.addWidget(self._preset_import_btn)
         self._presets_widget = QtWidgets.QWidget()
         self._presets_widget.setLayout(presets_row)
         cont_layout.addWidget(self._presets_widget)
@@ -1526,6 +1711,18 @@ class StukachPanel(QtWidgets.QWidget):
         self._issues_only_btn.clicked.connect(self._on_issues_only)
         filt_row.addWidget(self._issues_only_btn)
         oc_layout.addLayout(filt_row)
+
+        self._obj_check_combo = QtWidgets.QComboBox()
+        self._obj_check_combo.setFixedHeight(_BTN_H)
+        self._obj_check_combo.setToolTip(
+            "Show only objects with issues from the selected check")
+        self._obj_check_combo.addItem("-- all checks --", "")
+        for _cat, _keys in _core.CHECK_CATEGORIES.items():
+            for _key in _keys:
+                self._obj_check_combo.addItem(
+                    _CHECK_DISPLAY_NAMES.get(_key, _key), _key)
+        self._obj_check_combo.currentIndexChanged.connect(self._on_obj_check_filter)
+        oc_layout.addWidget(self._obj_check_combo)
 
         self._expand_all_btn = QtWidgets.QPushButton("Expand All")
         self._expand_all_btn.setFixedHeight(_BTN_H_SM)
@@ -1711,8 +1908,46 @@ class StukachPanel(QtWidgets.QWidget):
 
     # ── slots ──
 
+    def _prompt_default_preset(self, name: str) -> str:
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Default Check Preset")
+        lay = QtWidgets.QVBoxLayout(dlg)
+        lbl = QtWidgets.QLabel(
+            "Default preset '%s'\nApply it to this validation run?" % name, dlg)
+        lay.addWidget(lbl)
+        cb = QtWidgets.QCheckBox("Apply preset", dlg)
+        cb.setChecked(True)
+        lay.addWidget(cb)
+        hint = QtWidgets.QLabel(
+            "Shown once per scene; Cancel = don't validate yet", dlg)
+        hint.setEnabled(False)
+        lay.addWidget(hint)
+        bb = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
+            dlg)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return "cancel"
+        return "apply" if cb.isChecked() else "skip"
+
     def _on_run(self) -> None:
         if self._run_btn.isChecked():
+            default_name = _manager.MayaCheck.take_default_preset_prompt()
+            if default_name:
+                choice = self._prompt_default_preset(default_name)
+                if choice == "cancel":
+                    self._run_btn.blockSignals(True)
+                    self._run_btn.setChecked(False)
+                    self._run_btn.blockSignals(False)
+                    self._run_btn.setText("RUN STUKACH")
+                    return
+                if choice == "apply":
+                    _manager.MayaCheck.load_preset(default_name)
+                    for box in self._category_boxes.values():
+                        box.refresh()
+                    self._refresh_preset_combo()
             scope = "SCENE" if self._scope_scene_btn.isChecked() else "SELECTED"
             _manager.MayaCheck.scope = scope
             _manager.MayaCheck.set_overlay_enabled(self._overlay_cb.isChecked())
@@ -1854,6 +2089,24 @@ class StukachPanel(QtWidgets.QWidget):
         self._filter_text = text.lower().strip()
         self._apply_filter()
 
+    def _on_check_filter_changed(self, text: str) -> None:
+        self._check_filter_text = (text or "").strip().lower()
+        for box in self._category_boxes.values():
+            box.set_filter(self._check_filter_text)
+        self._update_check_filter_visibility()
+
+    def _update_check_filter_visibility(self) -> None:
+        if not hasattr(self, "_no_checks_label"):
+            return
+        any_visible = any(getattr(box, "_visible_count", 0) > 0
+                          for box in self._category_boxes.values())
+        self._no_checks_label.setVisible(
+            bool(self._check_filter_text) and not any_visible)
+
+    def _on_obj_check_filter(self, index: int) -> None:
+        self._obj_check_filter = str(self._obj_check_combo.itemData(index) or "")
+        self._apply_filter()
+
     def _on_issues_only(self) -> None:
         self._issues_only = self._issues_only_btn.isChecked()
         self._apply_filter()
@@ -1875,6 +2128,23 @@ class StukachPanel(QtWidgets.QWidget):
         for name in _manager.MayaCheck.list_presets():
             self._preset_combo.addItem(name)
         self._preset_combo.blockSignals(False)
+        self._refresh_preset_controls()
+
+    def _refresh_preset_controls(self) -> None:
+        if not hasattr(self, "_preset_default_btn"):
+            return
+        mc = _manager.MayaCheck
+        active = mc.active_preset()
+        default = mc.default_preset()
+        is_def = bool(active) and active == default
+        self._preset_default_btn.setText("\u2605" if is_def else "\u2606")
+        self._preset_default_btn.setEnabled(bool(active))
+        if active:
+            self._preset_default_btn.setToolTip(
+                ("Default preset: %s (click to toggle)" % default) if is_def
+                else "Mark active preset '%s' as the default one" % active)
+        else:
+            self._preset_default_btn.setToolTip("Save or apply a preset first")
 
     def _on_preset_selected(self, index: int) -> None:
         if index <= 0:
@@ -1885,9 +2155,13 @@ class StukachPanel(QtWidgets.QWidget):
         self._preset_combo.blockSignals(True)
         self._preset_combo.setCurrentIndex(0)
         self._preset_combo.blockSignals(False)
+        for box in self._category_boxes.values():
+            box.refresh()
+        self._refresh_preset_controls()
 
     def _on_preset_save(self) -> None:
-        name, ok = QtWidgets.QInputDialog.getText(self, "Save Preset", "Preset name:")
+        name, ok = QtWidgets.QInputDialog.getText(
+            self, "Save Preset", "Preset name:")
         if not ok or not name.strip():
             return
         _manager.MayaCheck.save_preset(name.strip())
@@ -1903,6 +2177,69 @@ class StukachPanel(QtWidgets.QWidget):
         if reply == QtWidgets.QMessageBox.Yes:
             _manager.MayaCheck.delete_preset(name)
             self._refresh_preset_combo()
+
+    def _on_preset_toggle_default(self) -> None:
+        mc = _manager.MayaCheck
+        if not mc.active_preset():
+            QtWidgets.QMessageBox.information(
+                self, "Default Preset", "Save or apply a preset first.")
+            return
+        enabled = mc.toggle_default_preset()
+        self._refresh_preset_controls()
+        if enabled:
+            cmds.inViewMessage(
+                amg="STUKACH: default preset '%s'" % mc.active_preset(),
+                pos="topCenter", fade=True)
+        else:
+            cmds.inViewMessage(
+                amg="STUKACH: default preset cleared",
+                pos="topCenter", fade=True)
+
+    def _on_preset_export(self) -> None:
+        mc = _manager.MayaCheck
+        names = mc.list_presets()
+        if not names:
+            QtWidgets.QMessageBox.information(
+                self, "Export Preset", "No presets saved in this scene.")
+            return
+        active = mc.active_preset()
+        if len(names) == 1:
+            name = names[0]
+        else:
+            idx = names.index(active) if active in names else 0
+            name, ok = QtWidgets.QInputDialog.getItem(
+                self, "Export Preset", "Preset:", names, idx, False)
+            if not ok or not name:
+                return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Preset", name + ".json", "STUKACH Preset (*.json)")
+        if not path:
+            return
+        if mc.export_preset(name, path):
+            QtWidgets.QMessageBox.information(
+                self, "Export Preset", "Saved:\n%s" % path)
+        else:
+            QtWidgets.QMessageBox.warning(
+                self, "Export Preset", "Failed to export preset.")
+
+    def _on_preset_import(self) -> None:
+        mc = _manager.MayaCheck
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Import Preset", "", "STUKACH Preset (*.json)")
+        if not path:
+            return
+        name = mc.import_preset(path)
+        if not name:
+            QtWidgets.QMessageBox.warning(
+                self, "Import Preset", "Failed to import preset.")
+            return
+        self._refresh_preset_combo()
+        if mc.load_preset(name):
+            for box in self._category_boxes.values():
+                box.refresh()
+        self._refresh_preset_controls()
+        QtWidgets.QMessageBox.information(
+            self, "Import Preset", "Imported preset '%s'." % name)
 
     def _on_export(self, fmt: str) -> None:
         exts = {"json": "JSON (*.json)", "csv": "CSV (*.csv)",
@@ -1996,9 +2333,12 @@ class StukachPanel(QtWidgets.QWidget):
                     if coord:
                         parent_layout.addWidget(box)
                     else:
-                        # artist page: categories must sit between the
-                        # "Pipeline Checks:" label and the presets row
-                        parent_layout.insertWidget(1 + i, box)
+                        # artist page: categories sit after the check-search
+                        # row / "No matching checks" label, before presets
+                        insert_at = parent_layout.indexOf(self._no_checks_label) + 1
+                        if insert_at <= 0:
+                            insert_at = 2
+                        parent_layout.insertWidget(insert_at + i, box)
                     box.setVisible(True)   # setParent(None) hides the widget
 
         # scope buttons on both pages
@@ -2026,6 +2366,7 @@ class StukachPanel(QtWidgets.QWidget):
 
         for box in self._category_boxes.values():
             box.refresh()
+        self._update_check_filter_visibility()
         if not coord:
             self._refresh_objects(mc)
         self._update_score_block(mc)
@@ -2069,15 +2410,21 @@ class StukachPanel(QtWidgets.QWidget):
     def _apply_filter(self) -> None:
         visible = 0
         total = len(self._obj_rows)
+        chk_key = self._obj_check_filter
         for t, row in self._obj_rows.items():
             name = t.split("|")[-1].lower()
             ok = (not self._filter_text or self._filter_text in name)
             if ok and self._issues_only:
                 ok = row._status != "clean"
+            if ok and chk_key:
+                mco = _manager.MayaCheck.objects.get(t)
+                checker = mco.checkers.get(chk_key) if mco else None
+                if checker is None or checker.count <= 0:
+                    ok = False
             row.setVisible(ok)
             if ok:
                 visible += 1
-        if self._filter_text or self._issues_only:
+        if self._filter_text or self._issues_only or chk_key:
             self._objects_count.setText(f"{visible} / {total}")
         else:
             self._objects_count.setText(str(total))

@@ -21,6 +21,8 @@ import maya.cmds as cmds
 import stukach_core as _core   # vendored DCC-free core
 import maya.api.OpenMaya as om
 
+from . import uv_padding_scene as _padding_scene
+
 
 # ─── helpers ──────────────────────────────────────────────────────────────────
 
@@ -746,12 +748,16 @@ class MissingTextures(BaseCheck):
 # ─── UV (snapshot-driven, core 0.13.8) ──────────────────────────────────────────
 
 def _maya_linear_scale() -> float:
-    """Maya scene linear unit -> meters (for core texel density)."""
-    scale_map = {"meter": 1.0, "centimeter": 0.01, "millimeter": 0.001,
-                 "inch": 0.0254, "foot": 0.3048, "yard": 0.9144}
+    """Maya scene linear unit -> meters (matches Blender scale_length)."""
+    scale_map = {"m": 1.0, "meter": 1.0, "meters": 1.0,
+                 "cm": 0.01, "centimeter": 0.01, "centimeters": 0.01,
+                 "mm": 0.001, "millimeter": 0.001, "millimeters": 0.001,
+                 "in": 0.0254, "inch": 0.0254, "inches": 0.0254,
+                 "ft": 0.3048, "foot": 0.3048, "feet": 0.3048,
+                 "yd": 0.9144, "yard": 0.9144, "yards": 0.9144}
     try:
-        linear = cmds.currentUnit(query=True, linear=True)
-        return scale_map.get(linear, 1.0)
+        linear = cmds.currentUnit(query=True, linear=True, fullName=True)
+        return scale_map.get(str(linear).lower(), 1.0)
     except Exception:
         return 1.0
 
@@ -782,7 +788,7 @@ class UVStretch(SnapshotCheck):
 class UVTexelDensity(SnapshotCheck):
     """Texel density (px/cm). INFO; count=1 if a target is set and out of tolerance."""
     severity = "INFO"
-    _TD_TEX_SIZE = 2048
+    _TD_TEX_SIZE = 4096   # matches Blender preference default (uv_td_texture_size='3')
     _TD_TARGET = 0.0
     _TD_TOLERANCE = 0.20
 
@@ -808,32 +814,31 @@ class UVMicroShell(SnapshotCheck):
             snap, island_area=_MICRO_SHELL_ISLAND_AREA))
 
 
-_UV_PADDING_MAX_POLYS = 50_000
-_UV_PADDING_SHELL_PX = 16
-_UV_PADDING_TILE_PX = 8
-_UV_PADDING_TEX_SIZE = 4096
+_UV_PADDING_MAX_POLYS = _padding_scene.UV_PADDING_MAX_POLYS
+_UV_PADDING_SHELL_PX = _padding_scene.UV_PADDING_SHELL_PX
+_UV_PADDING_TILE_PX = _padding_scene.UV_PADDING_TILE_PX
+_UV_PADDING_TEX_SIZE = _padding_scene.UV_PADDING_TEX_SIZE
 
 
 class UVPadding(SnapshotCheck):
-    """UV islands closer than shell_px to another island, or tile_px to a UDIM border.
+    """Cross-object UV padding, per UDIM tile (scene scope).
 
-    Snapshot-driven wrapper over the core scene-rule evaluator (single snapshot
-    batch keeps Maya's per-object verdict while sharing core semantics).
+    Per-object pass only resets the container; MayaCheck runs the core
+    scene-rule evaluator once over every tracked snapshot with uv_padding
+    enabled and writes each object's finding back through write_finding().
+    UI/overlay contract is unchanged (count, bad components, metric_text).
     Severity INFO.
     """
     severity = "INFO"
 
     def run_snapshot(self, snap):
-        findings, _stats = _core.checks.uv.check_uv_padding_scene(
-            {snap.node: snap},
-            tex_size=_UV_PADDING_TEX_SIZE,
-            shell_px=_UV_PADDING_SHELL_PX,
-            tile_px=_UV_PADDING_TILE_PX,
-            max_polys=_UV_PADDING_MAX_POLYS,
-        )
-        finding = findings.get(snap.node)
-        if finding is not None:
-            _absorb(self, snap, finding)
+        self.reset()
+
+    def write_finding(self, snap, finding):
+        if finding is None:
+            self.reset()
+            return
+        _absorb(self, snap, finding)
 
 
 # ─── Z-FIGHTING (ported from Blender) ────────────────────────────────────────
