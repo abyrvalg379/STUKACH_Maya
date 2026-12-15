@@ -83,7 +83,8 @@ _CHECK_OVERLAY_COLORS = {
     "uv_micro_shell": "#FF00CC", "uv_padding": "#FF9900",
     "obj_naming": "#FF8000", "col_naming": "#808080", "mat_numbering": "#FF6619",
     "mat_suffix": "#808080", "mat_assignment": "#808080",
-    "missing_textures": "#FF3333", "unused_data": "#99661A",
+    "missing_textures": "#FF3333", "freeze_transform": "#FFAA00",
+    "delete_history": "#808080", "unused_data": "#99661A",
 }
 
 

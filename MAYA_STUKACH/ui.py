@@ -116,7 +116,8 @@ _C_YELLOW   = "#b0a060"
 _C_RED      = "#ad4133"
 
 # Checks with an auto-fix operator (category Fix button + per-row Fix)
-_FIXABLE = frozenset({"non_applied_transform", "scale", "construction_history",
+_FIXABLE = frozenset({"non_applied_transform", "scale", "freeze_transform",
+                      "construction_history", "delete_history",
                       "non_manifold", "mat_suffix", "unused_data"})
 
 
@@ -143,7 +144,8 @@ _CHECK_SWATCH = {
     "uv_micro_shell": "#FF00CC", "uv_padding": "#FF9900",
     "obj_naming": "#FF8000", "col_naming": "#808080", "mat_numbering": "#FF6619",
     "mat_suffix": "#808080", "mat_assignment": "#808080",
-    "missing_textures": "#FF3333", "unused_data": "#99661A",
+    "missing_textures": "#FF3333", "freeze_transform": "#FFAA00",
+    "delete_history": "#808080", "unused_data": "#99661A",
     "hard_edges": "#CC6600", "lamina": "#FF0066",
     "zero_length_edges": "#FF33CC", "starlike": "#66FFCC",
     "missing_uvs": "#CCFF33", "duplicated_names": "#FF1111",
@@ -175,7 +177,9 @@ _CHECK_DISPLAY_NAMES = {
     "uv_padding": "UV Padding", "obj_naming": "Object Name",
     "col_naming": "Group Name", "mat_numbering": "Mat Numbering",
     "mat_suffix": "Mat Suffix", "mat_assignment": "Mat Assignment",
-    "missing_textures": "Missing Textures", "unused_data": "Unused Data",
+    "missing_textures": "Missing Textures",
+    "freeze_transform": "Freeze Transform", "delete_history": "Delete History",
+    "unused_data": "Unused Data",
     "hard_edges": "Sharp Edges Not Hard", "lamina": "Lamina",
     "zero_length_edges": "Zero Length Edges", "starlike": "Starlike",
     "missing_uvs": "Missing UVs", "duplicated_names": "Duplicated Names",
@@ -216,6 +220,8 @@ CHECK_DESCRIPTIONS = {
     "mat_suffix": "Material names must end with the _mat suffix.",
     "mat_assignment": "Empty material slots (slot exists, no material) — black geometry in render.",
     "missing_textures": "Detect missing texture files referenced in material networks.",
+    "freeze_transform": "Object translate/rotate/scale are not identity — freeze transforms before publish.",
+    "delete_history": "Object still carries construction history — delete history before publish.",
     "unused_data": "Empty vertex groups and leftover custom mesh attributes.",
     "hard_edges": "Edges with a steep dihedral angle that are not marked hard — smooth shading artifacts.",
     "lamina": "Zero-thickness faces folded onto themselves — break booleans, subdivision and export.",

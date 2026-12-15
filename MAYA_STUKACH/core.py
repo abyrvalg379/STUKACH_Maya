@@ -161,6 +161,105 @@ def _absorb(check, snap, finding):
         check.metric_text = finding.metric
 
 
+_SCENE_CACHE = {}
+
+
+def clear_scene_caches() -> None:
+    """Drop per-validation-cycle scene caches (call at RUN start / after fixes)."""
+    _SCENE_CACHE.clear()
+
+
+def _texture_path_exists(tex_path: str) -> bool:
+    """Resolve a Maya texture path (workspace/env/UDIM pattern) and test it."""
+    import glob
+    import os
+    raw = os.path.expandvars(tex_path)
+    resolved = raw
+    try:
+        expanded = cmds.workspace(expandName=raw)
+        if expanded:
+            resolved = expanded
+    except Exception:
+        pass
+    resolved = os.path.expandvars(resolved)
+    if not os.path.isabs(resolved):
+        try:
+            ws = cmds.workspace(q=True, rootDirectory=True)
+        except Exception:
+            ws = ""
+        if ws:
+            resolved = os.path.join(ws, resolved)
+    if "<UDIM>" in resolved or "<UVTILE>" in resolved:
+        pattern = resolved.replace("<UDIM>", "*").replace("<UVTILE>", "*")
+        return bool(glob.glob(pattern))
+    return os.path.exists(resolved)
+
+
+def _is_default_shading_group(sg_name: str) -> bool:
+    base = sg_name.split(":")[-1].lower()
+    return (base.startswith("initialshadinggroup")
+            or base.startswith("defaultshadinggroup"))
+
+
+def _mesh_material_info(dag_path: om.MDagPath) -> dict:
+    """Shared per-shape material/shader/texture info for Material + Naming checks.
+
+    Cached per validation cycle (cleared by clear_scene_caches()) so MatSuffix,
+    MatAssignment, MatNumbering and MissingTextures do not each re-walk Maya's
+    shading connections for the same mesh.
+    """
+    import os
+    sdp = _shape_dag(dag_path)
+    shape = sdp.fullPathName()
+    key = ("mesh_materials", shape)
+    info = _SCENE_CACHE.get(key)
+    if info is not None:
+        return info
+    mesh = om.MFnMesh(sdp)
+    shaders_arr, face_shader_idx = mesh.getConnectedShaders(0)
+    sg_entries = []
+    all_mats = []
+    for sh_obj in shaders_arr:
+        sg_name = om.MFnDependencyNode(sh_obj).name()
+        surf = cmds.listConnections(sg_name + ".surfaceShader") or []
+        mats = sorted(set(cmds.ls(surf) or []))
+        sg_entries.append((sg_name, mats))
+        all_mats.extend(mats)
+    unassigned = sum(1 for idx in face_shader_idx if idx < 0)
+    default_faces = 0
+    for i, (sg_name, _mats) in enumerate(sg_entries):
+        if _is_default_shading_group(sg_name):
+            default_faces += sum(1 for idx in face_shader_idx if idx == i)
+    missing = []
+    seen = set()
+    for sg_name, _mats in sg_entries:
+        upstream = cmds.listConnections(sg_name, d=False, s=True) or []
+        file_nodes = cmds.listConnections(upstream, type="file") or []
+        for fn in file_nodes:
+            try:
+                tex_path = cmds.getAttr(fn + ".fileTextureName")
+            except Exception:
+                continue
+            if not tex_path:
+                continue
+            norm = os.path.normpath(os.path.expandvars(tex_path))
+            if norm in seen:
+                continue
+            seen.add(norm)
+            if not _texture_path_exists(tex_path):
+                missing.append(os.path.basename(tex_path))
+    info = {
+        "shape": shape,
+        "sg_entries": sg_entries,
+        "materials": sorted(set(all_mats)),
+        "unassigned": unassigned,
+        "default_faces": default_faces,
+        "missing_textures": missing,
+    }
+    _SCENE_CACHE[key] = info
+    return info
+
+
 def _newell_normal(points, verts):
     """Newell's method face normal — robust for concave/n-gon faces."""
     nx = ny = nz = 0.0
@@ -296,6 +395,49 @@ class ConstructionHistory(BaseCheck):
             top = ", ".join("%s x%d" % (t, c)
                             for t, c in types.most_common(5))
             self.metric_text = "history: " + top
+
+
+class FreezeTransform(BaseCheck):
+    """Transform is not frozen: translate/rotate/scale are not identity."""
+    severity = "WARNING"
+    _T_THRESHOLD = 0.001
+    _R_THRESHOLD = 1e-4
+    _S_THRESHOLD = 0.001
+
+    def run(self, dag_path: om.MDagPath) -> None:
+        self.reset()
+        node = dag_path.fullPathName()
+        tx = cmds.getAttr(f"{node}.translateX")
+        ty = cmds.getAttr(f"{node}.translateY")
+        tz = cmds.getAttr(f"{node}.translateZ")
+        rx = cmds.getAttr(f"{node}.rotateX")
+        ry = cmds.getAttr(f"{node}.rotateY")
+        rz = cmds.getAttr(f"{node}.rotateZ")
+        sx = cmds.getAttr(f"{node}.scaleX")
+        sy = cmds.getAttr(f"{node}.scaleY")
+        sz = cmds.getAttr(f"{node}.scaleZ")
+        # normalize full turns, e.g. 360° is a frozen rotation
+        rx = ((rx + 180.0) % 360.0) - 180.0
+        ry = ((ry + 180.0) % 360.0) - 180.0
+        rz = ((rz + 180.0) % 360.0) - 180.0
+        parts = []
+        if (abs(tx) > self._T_THRESHOLD or abs(ty) > self._T_THRESHOLD
+                or abs(tz) > self._T_THRESHOLD):
+            parts.append(f"T({tx:.3f},{ty:.3f},{tz:.3f})")
+        if (abs(rx) > self._R_THRESHOLD or abs(ry) > self._R_THRESHOLD
+                or abs(rz) > self._R_THRESHOLD):
+            parts.append(f"R({rx:.2f},{ry:.2f},{rz:.2f})")
+        if (abs(sx - 1.0) > self._S_THRESHOLD
+                or abs(sy - 1.0) > self._S_THRESHOLD
+                or abs(sz - 1.0) > self._S_THRESHOLD):
+            parts.append(f"S({sx:.3f},{sy:.3f},{sz:.3f})")
+        if parts:
+            self._count = 1
+            self.metric_text = "not frozen: " + " ".join(parts)
+
+
+class DeleteHistory(ConstructionHistory):
+    """Cleanup alias: object still carries construction history."""
 
 
 class OriginAtZero(BaseCheck):
@@ -513,17 +655,9 @@ class MatSuffix(BaseCheck):
 
     def run(self, dag_path: om.MDagPath) -> None:
         self.reset()
-        mesh = _get_mesh_fn(dag_path)
-        shaders_arr, _ = mesh.getConnectedShaders(0)
-        bad = []
-        for sh_obj in shaders_arr:
-            sg_name = om.MFnDependencyNode(sh_obj).name()
-            # Get all materials connected to this shading group
-            connected = cmds.listConnections(sg_name + ".surfaceShader") or []
-            mats = cmds.ls(connected) or []
-            for m in set(mats):
-                if not m.endswith(_DEFAULT_MAT_SUFFIX):
-                    bad.append(m)
+        info = _mesh_material_info(dag_path)
+        bad = [m for m in info["materials"]
+               if not m.endswith(_DEFAULT_MAT_SUFFIX)]
         self._count = len(bad)
         if bad:
             self.metric_text = ", ".join(bad[:3])
@@ -535,17 +669,8 @@ class MatAssignment(BaseCheck):
 
     def run(self, dag_path: om.MDagPath) -> None:
         self.reset()
-        mesh = _get_mesh_fn(dag_path)
-        shaders_arr, face_shader_idx = mesh.getConnectedShaders(0)
-        # -1 in face_shader_idx means no shader assigned
-        unassigned = sum(1 for idx in face_shader_idx if idx < 0)
-        # Default lambert1 / initialShadingGroup counts as unassigned
-        default_faces = 0
-        for i, sh_obj in enumerate(shaders_arr):
-            sg_name = om.MFnDependencyNode(sh_obj).name().lower()
-            if "initial" in sg_name or sg_name == "defaultshader":
-                default_faces += sum(1 for idx in face_shader_idx if idx == i)
-        total_bad = unassigned + default_faces
+        info = _mesh_material_info(dag_path)
+        total_bad = info["unassigned"] + info["default_faces"]
         self._count = total_bad
         if total_bad:
             self.metric_text = f"{total_bad} face(s) with default/no material"
@@ -652,24 +777,13 @@ class MatNumbering(BaseCheck):
 
     def run(self, dag_path: om.MDagPath) -> None:
         self.reset()
-        sdp = _shape_dag(dag_path)
-        shape = sdp.fullPathName()
+        info = _mesh_material_info(dag_path)
         transform = dag_path.fullPathName()
         if cmds.nodeType(transform) == "mesh":
             parent = cmds.listRelatives(transform, parent=True, fullPath=True)
             transform = parent[0] if parent else transform
-        # Find shading engines via the mesh shape (not the transform)
-        shading_engines = cmds.listConnections(shape, type="shadingEngine") or []
-        bad_names = []
-        seen = set()
-        for sg in shading_engines:
-            mats = cmds.ls(cmds.listConnections(sg + ".surfaceShader") or []) or []
-            for mat in mats:
-                if mat in seen:
-                    continue
-                seen.add(mat)
-                if self._RE_NUMBERING.search(mat):
-                    bad_names.append(mat)
+        bad_names = [m for m in info["materials"]
+                     if self._RE_NUMBERING.search(m)]
         self._count = len(bad_names)
         if bad_names:
             self._bad_components = [transform]
@@ -685,35 +799,11 @@ class MissingTextures(BaseCheck):
 
     def run(self, dag_path: om.MDagPath) -> None:
         self.reset()
-        import os
-        sdp = _shape_dag(dag_path)
-        shape = sdp.fullPathName()
         transform = dag_path.fullPathName()
         if cmds.nodeType(transform) == "mesh":
             parent = cmds.listRelatives(transform, parent=True, fullPath=True)
             transform = parent[0] if parent else transform
-
-        shading_engines = cmds.listConnections(shape, type="shadingEngine") or []
-        seen = set()
-        missing = []
-        for sg in shading_engines:
-            file_nodes = cmds.listConnections(cmds.listConnections(sg, d=False, s=True) or [],
-                                              type="file") or []
-            for fn in file_nodes:
-                try:
-                    tex_path = cmds.getAttr(fn + ".fileTextureName")
-                except Exception:
-                    continue
-                if not tex_path or tex_path in seen:
-                    continue
-                seen.add(tex_path)
-                # Resolve relative to workspace + expand env vars
-                resolved = os.path.expandvars(tex_path)
-                if not os.path.isabs(resolved):
-                    ws = cmds.workspace(q=True, rootDirectory=True)
-                    resolved = os.path.join(ws, resolved)
-                if not os.path.exists(resolved):
-                    missing.append(os.path.basename(tex_path))
+        missing = list(_mesh_material_info(dag_path)["missing_textures"])
         self._count = len(missing)
         if missing:
             self._bad_components = [transform]
@@ -1157,7 +1247,8 @@ CHECK_TYPES: dict = {
     "mat_assignment":       MatAssignment,
     "missing_textures":     MissingTextures,
     # CLEANUP
-    "missing_textures":     MissingTextures,
+    "freeze_transform":     FreezeTransform,
+    "delete_history":       DeleteHistory,
     "unused_data":          UnusedData,
     # SNAPSHOT-DRIVEN (modelChecker reference)
     "hard_edges":           HardEdges,
@@ -1188,7 +1279,7 @@ CHECK_CATEGORIES: dict = {
     "NAMING":     ("obj_naming", "col_naming", "mat_numbering",
                    "duplicated_names", "shape_names", "trailing_numbers"),
     "MATERIALS":  ("mat_suffix", "mat_assignment", "missing_textures"),
-    "CLEANUP":    ("unused_data",),
+    "CLEANUP":    ("freeze_transform", "delete_history", "unused_data"),
 }
 
 CHECK_SEVERITIES: dict = {

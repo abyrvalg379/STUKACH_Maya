@@ -1,10 +1,10 @@
 # STUKACH for Maya
 
-Pipeline asset validator for Autodesk Maya. 44 checkers across 7 categories — topology, transforms, symmetry, UV, naming, materials, cleanup — plus a scene-units check, with a per-face viewport overlay, one-click fixes, and a Qt panel that docks into Maya's UI by default.
+Pipeline asset validator for Autodesk Maya. 46 checkers across 7 categories — topology, transforms, symmetry, UV, naming, materials, cleanup — plus a scene-units check, with a per-face viewport overlay, one-click fixes, and a Qt panel that docks into Maya's UI by default.
 
 Part of the **STUKACH — Pipeline Asset Validation System**. The Blender version lives at [abyrvalg379/STUKACH](https://github.com/abyrvalg379/STUKACH).
 
-**Author:** Maksim Kovalev · **Version:** 1.4.2 · **License:** GPL-3.0
+**Author:** Maksim Kovalev · **Version:** 1.4.3 · **License:** GPL-3.0
 
 *Документация на русском: [README.ru.md](README.ru.md)*
 
@@ -26,9 +26,9 @@ Part of the **STUKACH — Pipeline Asset Validation System**. The Blender versio
 
 The installer copies the package to `Documents/maya/2025/scripts/MAYA_STUKACH/`, the plugin to `Documents/maya/2025/plug-ins/`, and installs numpy/scipy into the Maya Python if missing.
 
-## Checkers (44)
+## Checkers (46)
 
-43 checks in 7 categories + **Scene Units** (scene-level, outside the category count).
+45 checks in 7 categories + **Scene Units** (scene-level, outside the category count).
 
 | Category | # | Checks |
 |---|---|---|
@@ -38,7 +38,7 @@ The installer copies the package to `Documents/maya/2025/scripts/MAYA_STUKACH/`,
 | **UV** | 10 | single UV set, UDIM ready, UDIM bounds, material per UDIM, UV overlap, UV micro-shell, UV stretch, texel density, UV padding, missing UVs |
 | **Naming** | 6 | object naming, group naming, material numbering, duplicated names, shape names, trailing numbers |
 | **Materials** | 3 | material suffix, material assignment, missing textures |
-| **Cleanup** | 1 | unused data |
+| **Cleanup** | 3 | freeze transform, delete history, unused data |
 | **Scene** | 1 | scene units (linear unit must be meters) |
 
 ## Features

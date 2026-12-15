@@ -77,7 +77,7 @@ _TOPOLOGY_CHECKS = frozenset({
 
 # Checks that depend on transform (world position, rotation, scale)
 _TRANSFORM_CHECKS = frozenset({
-    "non_applied_transform", "scale", "origin_at_zero",
+    "non_applied_transform", "scale", "freeze_transform", "origin_at_zero",
     "symmetry_x", "symmetry_y", "symmetry_z",
 })
 
@@ -927,6 +927,7 @@ class MayaCheck:
             _overlay.clear()
             cls._notify_ui()
             return
+        _core.clear_scene_caches()
         cls._scene_ctx = build_scene_ctx(cls.objects)
         wanted = {k for k, en in cls._enabled_checks.items() if en}
         cls._wanted_flags = {
@@ -1038,6 +1039,7 @@ class MayaCheck:
     def run_object(cls, transform: str) -> None:
         mco = cls.objects.get(transform)
         if mco:
+            _core.clear_scene_caches()
             mco.run_enabled()
             cls._run_global_uv_padding()
             cls._run_global_z_fighting()
@@ -1397,9 +1399,12 @@ th{{background:#2a2a2a}}.meta{{margin-bottom:20px}}.status{{font-weight:bold;fon
         Returns the number of objects fixed. Supported checks:
           non_applied_transform -> freeze transforms (rotate)
           scale                 -> freeze transforms (scale)
+          freeze_transform      -> freeze all object transforms (T/R/S)
           construction_history  -> delete construction history
+          delete_history        -> delete construction history (Cleanup)
           non_manifold          -> polyCleanupArgList (non-manifold)
           mat_suffix            -> rename material to end with _mat
+          unused_data           -> remove empty influences / custom attributes
         """
         targets = [transform] if transform else list(cls.objects.keys())
         fixed = 0
@@ -1407,11 +1412,15 @@ th{{background:#2a2a2a}}.meta{{margin-bottom:20px}}.status{{font-weight:bold;fon
             if not cmds.objExists(t):
                 continue
             try:
+                did_fix = True
                 if check_key == "non_applied_transform":
                     cmds.makeIdentity(t, apply=True, rotate=True, translate=False, scale=False, normal=False)
                 elif check_key == "scale":
                     cmds.makeIdentity(t, apply=True, rotate=False, translate=False, scale=True, normal=False)
-                elif check_key == "construction_history":
+                elif check_key == "freeze_transform":
+                    cmds.makeIdentity(t, apply=True, translate=True, rotate=True,
+                                      scale=True, normal=False)
+                elif check_key in ("construction_history", "delete_history"):
                     cmds.delete(t, constructionHistory=True)
                 elif check_key == "non_manifold":
                     shapes = cmds.listRelatives(t, shapes=True, type='mesh', fullPath=True) or []
@@ -1431,25 +1440,32 @@ th{{background:#2a2a2a}}.meta{{margin-bottom:20px}}.status{{font-weight:bold;fon
                         except Exception as e:
                             alog("fix unused_data item %s: %s" % (item, e))
                 elif check_key == "mat_suffix":
-                    shapes = cmds.listRelatives(t, shapes=True, type='mesh', fullPath=True) or []
-                    for s in shapes:
-                        shading_engines = cmds.listConnections(s, type="shadingEngine") or []
-                        for sg in shading_engines:
-                            surf = cmds.listConnections(sg + ".surfaceShader") or []
-                            for mat in surf:
-                                if not mat.endswith("_mat"):
-                                    cmds.rename(mat, mat + "_mat")
+                    did_fix = False
+                    info = _core._mesh_material_info(_core._get_dag_path(t))
+                    for mat in info["materials"]:
+                        if mat.endswith("_mat"):
+                            continue
+                        target = mat + "_mat"
+                        if cmds.objExists(target):
+                            alog("fix mat_suffix: target exists: %s" % target)
+                            continue
+                        cmds.rename(mat, target)
+                        did_fix = True
                 else:
                     continue
-                fixed += 1
+                if did_fix:
+                    fixed += 1
             except Exception as e:
                 alog(f"fix {check_key} on {t}: {e}")
+        if fixed:
+            _core.clear_scene_caches()
         return fixed
 
     @classmethod
     def fix_all_enabled(cls) -> int:
         """Run fix for every enabled check that has a fix, on all tracked objects."""
-        fixable = {"non_applied_transform", "scale", "construction_history",
+        fixable = {"non_applied_transform", "scale",
+                   "freeze_transform", "construction_history", "delete_history",
                    "non_manifold", "mat_suffix", "unused_data"}
         total = 0
         for key in fixable:
