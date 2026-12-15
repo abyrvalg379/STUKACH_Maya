@@ -12,35 +12,58 @@ from typing import List, Optional
 from ..model import MeshSnapshot, Finding
 
 
+def uv_groups(snap: MeshSnapshot):
+    """Cached per-snapshot UV corner arrays grouped by polygon arity.
+
+    UV checks repeatedly rebuild the same (ids, face_verts, face_uvs) arrays
+    from Python tuples.  One cache per snapshot removes those generators from
+    islands / stretch / texel-density / micro-shell / overlap.
+    Returns (n_faces, n_common, [(arity, face_ids, vert_idx, uv_array), ...]).
+    """
+    import numpy as np
+    cached = getattr(snap, "_uv_groups_cache", None)
+    if cached is not None:
+        return cached
+    face_uvs = snap.face_uvs
+    fv = snap.face_verts
+    n = len(face_uvs)
+    n_common = min(n, len(fv)) if n else 0
+    groups = []
+    if n_common > 0 and not all(uvs is None for uvs in face_uvs[:n_common]):
+        arity = np.fromiter((len(v) for v in fv[:n_common]),
+                            dtype=np.int64, count=n_common)
+        has = np.fromiter((uvs is not None for uvs in face_uvs[:n_common]),
+                          dtype=bool, count=n_common)
+        for na in np.unique(arity[has]):
+            na = int(na)
+            if na < 1:
+                continue
+            ids = np.nonzero((arity == na) & has)[0]
+            if not ids.size:
+                continue
+            idx = np.fromiter((v for fi in ids for v in fv[fi]),
+                              dtype=np.int64, count=ids.size * na
+                              ).reshape(ids.size, na)
+            flat = np.fromiter((x for fi in ids for x in face_uvs[fi]),
+                               dtype=np.float64, count=ids.size * 2 * na)
+            groups.append((na, ids, idx, flat.reshape(ids.size, na, 2)))
+    result = (n, n_common, groups)
+    snap._uv_groups_cache = result
+    return result
+
+
 def _uv_islands_numpy(snap: MeshSnapshot, precision: int = 6):
     """Vectorized island labelling: rounded-UV edge keys + min-label
     propagation, no per-corner Python loops (the reference dict/union-find
     path stays as a fallback)."""
     import numpy as np
-    face_uvs = snap.face_uvs
-    n = len(face_uvs)
-    if n == 0 or all(uvs is None for uvs in face_uvs):
-        return None
-    fv = snap.face_verts
-    if not fv:
+    n, n_common, groups = uv_groups(snap)
+    if n == 0 or not groups:
         return None
     npts = max(1, len(snap.points))
-    n_common = min(n, len(fv))
-    arity = np.fromiter((len(v) for v in fv[:n_common]),
-                        dtype=np.int64, count=n_common)
-    has = np.fromiter((uvs is not None for uvs in face_uvs[:n_common]),
-                      dtype=bool, count=n_common)
 
     faces_parts, keys_parts = [], []
-    for na in np.unique(arity[has]):
-        ids = np.nonzero((arity == na) & has)[0]
-        if not ids.size:
-            continue
-        idx = np.fromiter((v for fi in ids for v in fv[fi]),
-                          dtype=np.int64, count=ids.size * na).reshape(ids.size, na)
-        flat = np.fromiter((x for fi in ids for x in face_uvs[fi]),
-                           dtype=np.float64, count=ids.size * 2 * na)
-        uv = flat.reshape(ids.size, na, 2)
+    for na, ids, idx, uv in groups:
         r = np.round(uv, precision)
         r = np.where(r == 0.0, 0.0, r)
         bits = r.view(np.int64)
@@ -64,7 +87,10 @@ def _uv_islands_numpy(snap: MeshSnapshot, precision: int = 6):
     faces = np.concatenate(faces_parts)
     keys = np.concatenate(keys_parts, axis=0)
 
-    _uniq, inv, cnt = np.unique(keys, axis=0, return_inverse=True,
+    keys = np.ascontiguousarray(keys)
+    key_view = keys.view(
+        np.dtype((np.void, keys.dtype.itemsize * keys.shape[1]))).ravel()
+    _uniq, inv, cnt = np.unique(key_view, return_inverse=True,
                                 return_counts=True)
     inv = np.asarray(inv).ravel()
     multi = cnt[inv] > 1
@@ -95,6 +121,9 @@ def _uv_islands_numpy(snap: MeshSnapshot, precision: int = 6):
 
     out = np.full(n, -1, dtype=np.int64)
     uv_faces = np.zeros(n, dtype=bool)
+    has = np.zeros(n_common, dtype=bool)
+    for _na, ids, _idx, _uv in groups:
+        has[ids] = True
     uv_faces[:n_common] = has
     lab = labels[uv_faces]
     if lab.size:
@@ -268,24 +297,30 @@ def check_uv_micro_shell(snap: MeshSnapshot,
     forgotten shells too small to receive meaningful texture detail
     (≈ 6px x 6px at 2048 for the default threshold).  Area sums the fan
     triangles of each face's UV contour."""
+    import numpy as np
     p2i = uv_islands(snap)
     if p2i is None:
         return None
+    _n, _n_common, groups = uv_groups(snap)
+    if not groups:
+        return None
     n_islands = max(p2i) + 1
-    areas = [0.0] * n_islands
-    for fi, uvs in enumerate(snap.face_uvs):
-        isl = p2i[fi]
-        if isl < 0 or uvs is None:
+    areas = np.zeros(n_islands, dtype=np.float64)
+    p2i_arr = np.asarray(p2i, dtype=np.int64)
+    for na, ids, _idx, uv in groups:
+        if na < 3:
             continue
-        nv = len(uvs) // 2
-        if nv < 3:
-            continue
-        ax, ay = uvs[0], uvs[1]
-        for i in range(1, nv - 1):
-            bx, by = uvs[i * 2], uvs[i * 2 + 1]
-            cx, cy = uvs[(i + 1) * 2], uvs[(i + 1) * 2 + 1]
-            areas[isl] += abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) * 0.5
-    bad = [isl for isl in range(n_islands) if areas[isl] < island_area]
+        u0 = uv[:, 0:1, :]
+        ua = uv[:, 1:na - 1, :] - u0
+        ub = uv[:, 2:, :] - u0
+        face_area = np.abs(ua[..., 0] * ub[..., 1]
+                           - ua[..., 1] * ub[..., 0]).sum(axis=1) * 0.5
+        labs = p2i_arr[ids]
+        valid = labs >= 0
+        if valid.any():
+            areas += np.bincount(labs[valid], weights=face_area[valid],
+                                 minlength=n_islands)
+    bad = np.nonzero(areas < island_area)[0].tolist()
     if not bad:
         return None
     bad_set = set(bad)
@@ -406,8 +441,10 @@ def _uv_grid_pairs(aabbs, tri_poly, tri_island, grid_size: int = 128):
     order = np.argsort(cell, kind="stable")
     tri = tri[order]
     cell = cell[order]
-    _uniq, starts_c, counts_c = np.unique(cell, return_index=True,
-                                          return_counts=True)
+    # cell is already sorted: group starts/counts without np.unique(axis)
+    starts_c = np.flatnonzero(
+        np.concatenate(([True], cell[1:] != cell[:-1])))
+    counts_c = np.diff(np.concatenate((starts_c, [cell.size])))
     local = np.arange(tri.size, dtype=np.int64) - np.repeat(starts_c, counts_c)
     remaining = np.repeat(counts_c, counts_c) - local - 1
     total = int(remaining.sum())
@@ -423,7 +460,10 @@ def _uv_grid_pairs(aabbs, tri_poly, tri_island, grid_size: int = 128):
     j = tri[dst]
     lo = np.minimum(i, j)
     hi = np.maximum(i, j)
-    pair = np.unique(lo * n + hi)
+    pair = lo * n + hi
+    pair.sort()
+    if pair.size > 1:
+        pair = pair[np.concatenate(([True], pair[1:] != pair[:-1]))]
     lo = pair // n
     hi = pair % n
     keep = poly[lo] != poly[hi]
@@ -488,53 +528,69 @@ def check_uv_overlap(snap: MeshSnapshot, max_tris: int = 80_000,
     Fan-triangulates each face's UV contour, drops non-finite triangles
     before any grid math, broad-phases on a 2D grid, then exact-tests the
     survivors.  count = flagged polygons."""
-    from math import isfinite
+    import numpy as np
     p2i = uv_islands(snap)
     if p2i is None:
         return None
 
-    tris = []          # (face_idx, (u,v), (u,v), (u,v))
-    for fi, uvs in enumerate(snap.face_uvs):
-        if uvs is None:
+    _n, _n_common, groups = uv_groups(snap)
+    if not groups:
+        return None
+    poly_parts, uv_parts = [], []
+    for na, ids, _idx, uv in groups:
+        if na < 3:
             continue
-        nv = len(uvs) // 2
-        for i in range(1, nv - 1):
-            tris.append((fi,
-                         (uvs[0], uvs[1]),
-                         (uvs[i * 2], uvs[i * 2 + 1]),
-                         (uvs[(i + 1) * 2], uvs[(i + 1) * 2 + 1])))
-    n_tris = len(tris)
+        base = uv[:, 0, :]
+        for k in range(1, na - 1):
+            poly_parts.append(ids)
+            uv_parts.append(np.stack((base, uv[:, k, :], uv[:, k + 1, :]),
+                                     axis=1))
+    if not poly_parts:
+        return None
+    tri_poly = np.concatenate(poly_parts)
+    tri_uv = np.concatenate(uv_parts, axis=0)
+    n_tris = int(tri_uv.shape[0])
     if n_tris == 0 or n_tris > max_tris:
         return None
-
-    tris = [t for t in tris
-            if all(isfinite(c) for c in t[1] + t[2] + t[3])]
-    if not tris:
+    finite = np.isfinite(tri_uv).all(axis=(1, 2))
+    if not finite.any():
         return None
-
-    aabbs = []
-    tri_poly = []
-    tri_isl = []
-    for fi, a, b, c in tris:
-        us = (a[0], b[0], c[0])
-        vs = (a[1], b[1], c[1])
-        aabbs.append((min(us), min(vs), max(us), max(vs)))
-        tri_poly.append(fi)
-        tri_isl.append(p2i[fi])
+    if not finite.all():
+        tri_uv = tri_uv[finite]
+        tri_poly = tri_poly[finite]
+        n_tris = int(tri_uv.shape[0])
+    aabbs = np.empty((n_tris, 4), dtype=np.float64)
+    aabbs[:, 0] = tri_uv[:, :, 0].min(axis=1)
+    aabbs[:, 1] = tri_uv[:, :, 1].min(axis=1)
+    aabbs[:, 2] = tri_uv[:, :, 0].max(axis=1)
+    aabbs[:, 3] = tri_uv[:, :, 1].max(axis=1)
+    tri_isl = np.asarray(p2i, dtype=np.int64)[tri_poly]
 
     flagged_polys = set()
     pairs = _uv_grid_pairs(aabbs, tri_poly, tri_isl, grid_size)
     if pairs is None:
-        pairs = _uv_grid_candidates(aabbs, tri_poly, tri_isl, grid_size)
-    for i, j in pairs:
-        umin_i, vmin_i, umax_i, vmax_i = aabbs[i]
-        umin_j, vmin_j, umax_j, vmax_j = aabbs[j]
-        if (umax_i < umin_j or umax_j < umin_i
-                or vmax_i < vmin_j or vmax_j < vmin_i):
-            continue
-        if _uv_tris_truly_overlap(tris[i][1:], tris[j][1:]):
-            flagged_polys.add(tris[i][0])
-            flagged_polys.add(tris[j][0])
+        pairs = _uv_grid_candidates(aabbs.tolist(), tri_poly.tolist(),
+                                    tri_isl.tolist(), grid_size)
+    if pairs:
+        pi = np.fromiter((p[0] for p in pairs), dtype=np.int64, count=len(pairs))
+        pj = np.fromiter((p[1] for p in pairs), dtype=np.int64, count=len(pairs))
+        keep = ((aabbs[pi, 2] >= aabbs[pj, 0])
+                & (aabbs[pj, 2] >= aabbs[pi, 0])
+                & (aabbs[pi, 3] >= aabbs[pj, 1])
+                & (aabbs[pj, 3] >= aabbs[pi, 1]))
+        pi = pi[keep]
+        pj = pj[keep]
+        if pi.size:
+            # materialise only triangles that survived the grid + AABB filters
+            used = np.union1d(pi, pj)
+            pts_need = tri_uv[used].tolist()
+            remap = {int(old): new for new, old in enumerate(used.tolist())}
+            tri_poly_list = tri_poly.tolist()
+            for i, j in zip(pi.tolist(), pj.tolist()):
+                if _uv_tris_truly_overlap(pts_need[remap[i]],
+                                          pts_need[remap[j]]):
+                    flagged_polys.add(tri_poly_list[i])
+                    flagged_polys.add(tri_poly_list[j])
     if not flagged_polys:
         return None
     return Finding("uv_overlap", "BLOCKER", len(flagged_polys),
@@ -557,25 +613,14 @@ def check_uv_stretch(snap: MeshSnapshot, threshold: float = 0.5) -> Optional[Fin
     P = np.asarray(snap.points, dtype=np.float64)
     if P.size == 0:
         return None
-    face_uvs = snap.face_uvs
-    n_common = min(nf, len(face_uvs))
-    arity = np.fromiter((len(v) for v in snap.face_verts[:n_common]),
-                        dtype=np.int64, count=n_common)
-    has = np.fromiter((uvs is not None for uvs in face_uvs[:n_common]),
-                      dtype=bool, count=n_common)
+    _n, _n_common, groups = uv_groups(snap)
+    if not groups:
+        return None
 
     bad = []
-    for n in np.unique(arity[has]):
-        if n < 1:
+    for na, ids, idx, uv in groups:
+        if na < 1:
             continue
-        ids = np.nonzero((arity == n) & has)[0]
-        if not ids.size:
-            continue
-        idx = np.fromiter((v for fi in ids for v in snap.face_verts[fi]),
-                          dtype=np.int64, count=ids.size * n).reshape(ids.size, n)
-        flat = np.fromiter((x for fi in ids for x in face_uvs[fi]),
-                           dtype=np.float64, count=ids.size * 2 * n)
-        uv = flat.reshape(ids.size, n, 2)
         poly = P[idx]
         nxt = np.roll(poly, -1, axis=1)
         prv = np.roll(poly, 1, axis=1)
@@ -632,32 +677,21 @@ def check_uv_texel_density(snap: MeshSnapshot, tex_size: int = 2048,
     P = np.asarray(snap.points, dtype=np.float64)
     if P.size == 0:
         return None
-    face_uvs = snap.face_uvs
-    n_common = min(nf, len(face_uvs))
-    arity = np.fromiter((len(v) for v in snap.face_verts[:n_common]),
-                        dtype=np.int64, count=n_common)
-    has = np.fromiter((uvs is not None for uvs in face_uvs[:n_common]),
-                      dtype=bool, count=n_common)
+    _n, _n_common, groups = uv_groups(snap)
+    if not groups:
+        return None
 
     uv_area = 0.0
     world_area = 0.0
-    for n in np.unique(arity[has]):
-        if n < 3:
+    for na, ids, idx, uv in groups:
+        if na < 3:
             continue
-        ids = np.nonzero((arity == n) & has)[0]
-        if not ids.size:
-            continue
-        idx = np.fromiter((v for fi in ids for v in snap.face_verts[fi]),
-                          dtype=np.int64, count=ids.size * n).reshape(ids.size, n)
-        flat = np.fromiter((x for fi in ids for x in face_uvs[fi]),
-                           dtype=np.float64, count=ids.size * 2 * n)
-        uv = flat.reshape(ids.size, n, 2)
         poly = P[idx]
         p0 = poly[:, 0:1, :]
-        p1 = poly[:, 1:n - 1, :]
+        p1 = poly[:, 1:na - 1, :]
         p2 = poly[:, 2:, :]
         u0 = uv[:, 0:1, :]
-        ua = uv[:, 1:n - 1, :] - u0
+        ua = uv[:, 1:na - 1, :] - u0
         ub = uv[:, 2:, :] - u0
         uv_area += float(np.abs(ua[..., 0] * ub[..., 1]
                                 - ua[..., 1] * ub[..., 0]).sum() * 0.5)
@@ -776,7 +810,8 @@ def _island_uv_points(snap: MeshSnapshot, max_polys: int, max_uv_verts: int):
     the addon's phase-1 collection); tile — dominant tile by corner vote.
     Returns ("too_many_polys", None) over the poly guard, (None, None) when
     the snapshot has no usable UVs or exceeds max_uv_verts."""
-    from math import floor, isfinite
+    import numpy as np
+    from math import floor
     key = (max_polys, max_uv_verts)
     cached = getattr(snap, "_pad_islands", None)
     if cached is not None and cached[0] == key:
@@ -788,23 +823,47 @@ def _island_uv_points(snap: MeshSnapshot, max_polys: int, max_uv_verts: int):
     if len(snap.face_verts) > max_polys:
         snap._pad_islands = (key, ("too_many_polys", None))
         return "too_many_polys", None
-    n_islands = max(p2i) + 1
+    _n, _n_common, groups = uv_groups(snap)
+    p2i_arr = np.asarray(p2i, dtype=np.int64)
+    n_islands = int(p2i_arr.max()) + 1
+    isl_parts, u_parts, v_parts, fi_parts = [], [], [], []
+    for na, ids, _idx, uv in groups:
+        labs = p2i_arr[ids]
+        keep = labs >= 0
+        if not keep.any():
+            continue
+        ids_k = ids[keep]
+        labs_k = labs[keep]
+        uv_k = uv[keep]
+        u_flat = uv_k[..., 0].reshape(-1)
+        v_flat = uv_k[..., 1].reshape(-1)
+        fin = np.isfinite(u_flat) & np.isfinite(v_flat)
+        if not fin.any():
+            continue
+        isl_parts.append(np.repeat(labs_k, na)[fin])
+        u_parts.append(u_flat[fin])
+        v_parts.append(v_flat[fin])
+        fi_parts.append(np.repeat(ids_k, na)[fin])
+    total = int(sum(a.size for a in u_parts))
+    if total == 0 or total > max_uv_verts:
+        snap._pad_islands = (key, (None, None))
+        return None, None
+    isl_c = np.concatenate(isl_parts)
+    u_c = np.concatenate(u_parts)
+    v_c = np.concatenate(v_parts)
+    fi_c = np.concatenate(fi_parts)
+    # preserve original face/corner order (votes tie-break uses first tile)
+    order = np.argsort(fi_c, kind="stable")
+    isl_c = isl_c[order].tolist()
+    u_c = u_c[order].tolist()
+    v_c = v_c[order].tolist()
     island_uvs = [[] for _ in range(n_islands)]
     island_votes = [dict() for _ in range(n_islands)]
-    total = 0
-    for fi, uvs in enumerate(snap.face_uvs):
-        isl = p2i[fi]
-        if isl < 0 or uvs is None:
-            continue
-        for i in range(0, len(uvs), 2):
-            u, v = uvs[i], uvs[i + 1]
-            if not (isfinite(u) and isfinite(v)):
-                continue
-            island_uvs[isl].append((u, v))
-            total += 1
-            tile = (int(floor(u)), int(floor(v)))
-            votes = island_votes[isl]
-            votes[tile] = votes.get(tile, 0) + 1
+    for isl, u, v in zip(isl_c, u_c, v_c):
+        island_uvs[isl].append((u, v))
+        tile = (int(floor(u)), int(floor(v)))
+        votes = island_votes[isl]
+        votes[tile] = votes.get(tile, 0) + 1
     if total == 0 or total > max_uv_verts:
         snap._pad_islands = (key, (None, None))
         return None, None
@@ -832,8 +891,17 @@ def _tile_shell_flags(u, v, isl, inv, shell_thr, compute_min,
     # one island never counts, so de-duplicating on (island, u, v) removes the
     # quadratic noise without changing distances to other islands.
     if n > 1:
-        rows = np.stack([isl, u.view(np.int64), v.view(np.int64)], axis=1)
-        _uniq, first = np.unique(rows, axis=0, return_index=True)
+        ub = u.view(np.int64)
+        vb = v.view(np.int64)
+        order_u = np.lexsort((vb, ub, isl))
+        s_isl = isl[order_u]
+        s_ub = ub[order_u]
+        s_vb = vb[order_u]
+        keep_u = np.ones(n, dtype=bool)
+        keep_u[1:] = ((s_isl[1:] != s_isl[:-1])
+                      | (s_ub[1:] != s_ub[:-1])
+                      | (s_vb[1:] != s_vb[:-1]))
+        first = order_u[keep_u]
         if first.size < n:
             u = u[first]
             v = v[first]

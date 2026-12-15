@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Vendor smoke: the Maya-vendored stukach_core must match STUKACH_CORE 0.13.9.
+"""Vendor smoke: the Maya-vendored stukach_core must match STUKACH_CORE 0.13.10.
 
 Pure Python (no Maya) — run with any Maya-compatible interpreter:
     py tests/test_core_vendor.py
@@ -63,8 +63,8 @@ def make_cube():
 
 
 print("[vendor version]")
-check(getattr(stukach_core, "__version__", "") == "0.13.9",
-      "vendored core is 0.13.9 (got %r)" % getattr(stukach_core, "__version__", None))
+check(getattr(stukach_core, "__version__", "") == "0.13.10",
+      "vendored core is 0.13.10 (got %r)" % getattr(stukach_core, "__version__", None))
 check("stukach_core.incremental" in sys.modules and "stukach_core.store" in sys.modules,
       "incremental.py and store.py are importable")
 check(len(RULES) >= 35, "object rule registry present (%d rules)" % len(RULES))

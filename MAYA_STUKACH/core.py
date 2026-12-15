@@ -472,8 +472,16 @@ class UVUDIMReady(SnapshotCheck):
 
     def run_snapshot(self, snap):
         import numpy as np
-        chunks = [np.asarray(uvs, dtype=np.float64).reshape(-1, 2)
-                  for uvs in snap.face_uvs if uvs]
+        try:
+            groups = _core.checks.uv.uv_groups(snap)[2]
+        except Exception:
+            groups = []
+        if groups:
+            chunks = [uv.reshape(-1, 2) for _na, _ids, _idx, uv in groups
+                      if uv.size]
+        else:
+            chunks = [np.asarray(uvs, dtype=np.float64).reshape(-1, 2)
+                      for uvs in snap.face_uvs if uvs]
         if not chunks:
             return
         arr = np.concatenate(chunks, axis=0)
