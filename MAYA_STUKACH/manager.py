@@ -1189,8 +1189,8 @@ th{{background:#2a2a2a}}.meta{{margin-bottom:20px}}.status{{font-weight:bold;fon
 
     # ── debug info (bug reports without crash logs) ──────────────────────────
 
-    @staticmethod
-    def _debug_name_masks():
+    @classmethod
+    def _debug_name_masks(cls):
         """Scene object / shape / material names to mask in Debug Info."""
         pairs = []
         for node_type, tag in (("transform", "<object>"),
