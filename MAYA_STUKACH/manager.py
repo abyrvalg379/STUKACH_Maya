@@ -63,6 +63,7 @@ def alog(msg: str) -> None:
 # Scope modes — same idea as Blender STUKACH
 _SCOPE_SCENE = "SCENE"        # validate every mesh transform in the scene
 _SCOPE_SELECTED = "SELECTED"  # validate only currently selected mesh transforms
+_SCOPE_COLLECTION = "COLLECTION"  # meshes sharing the selected object's layer/namespace
 
 
 # Checks that depend on mesh topology (vertices, edges, faces)
@@ -256,14 +257,81 @@ def set_ignore_list(transform: str, keys) -> None:
         alog(f"set_ignore_list failed on {transform}: {e}")
 
 
-def _all_mesh_transforms() -> List[str]:
+def _shape_visible(transform: str) -> bool:
+    """Viewport visibility: transform/shape + parent chain + display layers."""
+    try:
+        node = transform
+        while node:
+            try:
+                if not cmds.getAttr(node + ".visibility"):
+                    return False
+            except Exception:
+                pass
+            parents = cmds.listRelatives(node, parent=True, fullPath=True) or []
+            node = parents[0] if parents else None
+        for shp in (cmds.listRelatives(transform, shapes=True, type="mesh",
+                                       fullPath=True) or []):
+            try:
+                if not cmds.getAttr(shp + ".visibility"):
+                    return False
+            except Exception:
+                pass
+            for lay in (cmds.listConnections(shp, type="displayLayer") or []):
+                if lay != "defaultLayer":
+                    try:
+                        if not cmds.getAttr(lay + ".visibility"):
+                            return False
+                    except Exception:
+                        pass
+        for lay in (cmds.listConnections(transform, type="displayLayer") or []):
+            if lay != "defaultLayer":
+                try:
+                    if not cmds.getAttr(lay + ".visibility"):
+                        return False
+                except Exception:
+                    pass
+        return True
+    except Exception:
+        return True
+
+
+def _all_mesh_transforms(skip_hidden: bool = False) -> List[str]:
     """Return full-path transforms that own a mesh shape, anywhere in the scene."""
     transforms: List[str] = []
     for mesh in cmds.ls(type='mesh', long=True) or []:
         parents = cmds.listRelatives(mesh, parent=True, fullPath=True) or []
         if parents:
-            transforms.append(parents[0])
+            t = parents[0]
+            if skip_hidden and not _shape_visible(t):
+                continue
+            transforms.append(t)
     return transforms
+
+
+def _collection_mesh_transforms(skip_hidden: bool = False) -> List[str]:
+    """Collection scope: meshes sharing the selected object's display layer
+    (or namespace when the object is not in a custom layer)."""
+    sel = cmds.ls(selection=True, long=True, type="transform") or []
+    layers = set()
+    namespaces = set()
+    for t in sel:
+        for lay in (cmds.listConnections(t, type="displayLayer") or []):
+            if lay != "defaultLayer":
+                layers.add(lay)
+        short = t.split("|")[-1]
+        if ":" in short:
+            namespaces.add(short.rsplit(":", 1)[0])
+    targets = []
+    for t in _all_mesh_transforms(skip_hidden=skip_hidden):
+        if layers:
+            lays = set(cmds.listConnections(t, type="displayLayer") or [])
+            if lays & layers:
+                targets.append(t)
+        elif namespaces:
+            short = t.split("|")[-1]
+            if ":" in short and short.rsplit(":", 1)[0] in namespaces:
+                targets.append(t)
+    return targets
 
 
 class MayaCheck:
@@ -284,6 +352,13 @@ class MayaCheck:
     _running: bool = False
     _ui_callback = None   # callable() -> triggers UI refresh
     _uv_padding_tile_stats: dict = {}   # last cross-object padding tile stats
+    skip_hidden: bool = False
+    # UV quick settings (mirror Blender preferences defaults)
+    uv_tex_size: int = 4096
+    uv_td_target: float = 0.0
+    uv_td_tolerance: float = 0.20
+    uv_padding_shell_px: int = 16
+    uv_padding_tile_px: int = 8
 
     # ── public API ────────────────────────────────────────────────────────────
 
@@ -693,14 +768,104 @@ class MayaCheck:
 
     @classmethod
     def set_scope(cls, scope: str) -> None:
-        """Switch between SCENE and SELECTED scope, then re-validate."""
-        if scope not in (_SCOPE_SCENE, _SCOPE_SELECTED):
+        """Switch between SCENE / COLLECTION / SELECTED scope, then re-validate."""
+        if scope not in (_SCOPE_SCENE, _SCOPE_COLLECTION, _SCOPE_SELECTED):
             return
         cls.scope = scope
         if cls._running:
             # Drop manual-only objects so refresh_objects() repopulates cleanly
             cls.objects.clear()
             cls.refresh_objects()
+            cls.run_all()
+
+    @classmethod
+    def set_skip_hidden(cls, enabled: bool) -> None:
+        enabled = bool(enabled)
+        try:
+            cmds.optionVar(iv=("stukachSkipHidden", 1 if enabled else 0))
+        except Exception:
+            pass
+        if cls.skip_hidden == enabled:
+            return
+        cls.skip_hidden = enabled
+        if cls._running:
+            old = set(cls.objects.keys())
+            cls.refresh_objects()
+            # objects that became hidden must leave the tracked set
+            for t in list(cls.objects.keys()):
+                if cls.skip_hidden and t in old and not _shape_visible(t):
+                    del cls.objects[t]
+            cls.run_all()
+
+    @classmethod
+    def load_prefs(cls) -> None:
+        """Load Maya-side preference mirrors (skip hidden + UV quick settings)."""
+        def _iv(name, default):
+            try:
+                if cmds.optionVar(exists=name):
+                    return int(cmds.optionVar(query=name))
+            except Exception:
+                pass
+            return default
+        def _fv(name, default):
+            try:
+                if cmds.optionVar(exists=name):
+                    return float(cmds.optionVar(query=name))
+            except Exception:
+                pass
+            return default
+        cls.skip_hidden = bool(_iv("stukachSkipHidden", 0))
+        cls.uv_tex_size = max(64, _iv("stukachUvTexSize", 4096))
+        cls.uv_td_target = _fv("stukachUvTdTarget", 0.0)
+        cls.uv_td_tolerance = max(0.0, _fv("stukachUvTdTolerance", 0.20))
+        cls.uv_padding_shell_px = max(0, _iv("stukachUvPaddingShell", 16))
+        cls.uv_padding_tile_px = max(0, _iv("stukachUvPaddingTile", 8))
+        cls._apply_uv_settings()
+
+    @classmethod
+    def _apply_uv_settings(cls) -> None:
+        try:
+            _core.UVTexelDensity._TD_TEX_SIZE = int(cls.uv_tex_size)
+            _core.UVTexelDensity._TD_TARGET = float(cls.uv_td_target)
+            _core.UVTexelDensity._TD_TOLERANCE = float(cls.uv_td_tolerance)
+            _core._UV_PADDING_TEX_SIZE = int(cls.uv_tex_size)
+            _core._UV_PADDING_SHELL_PX = int(cls.uv_padding_shell_px)
+            _core._UV_PADDING_TILE_PX = int(cls.uv_padding_tile_px)
+        except Exception:
+            pass
+
+    @classmethod
+    def set_uv_settings(cls, tex_size=None, td_target=None, td_tolerance=None,
+                        padding_shell_px=None, padding_tile_px=None,
+                        run: bool = True) -> None:
+        if tex_size is not None:
+            cls.uv_tex_size = max(64, int(tex_size))
+        if td_target is not None:
+            cls.uv_td_target = max(0.0, float(td_target))
+        if td_tolerance is not None:
+            cls.uv_td_tolerance = max(0.0, float(td_tolerance))
+        if padding_shell_px is not None:
+            cls.uv_padding_shell_px = max(0, int(padding_shell_px))
+        if padding_tile_px is not None:
+            cls.uv_padding_tile_px = max(0, int(padding_tile_px))
+        for name, val in (
+                ("stukachUvTexSize", int(cls.uv_tex_size)),
+                ("stukachUvTdTarget", float(cls.uv_td_target)),
+                ("stukachUvTdTolerance", float(cls.uv_td_tolerance)),
+                ("stukachUvPaddingShell", int(cls.uv_padding_shell_px)),
+                ("stukachUvPaddingTile", int(cls.uv_padding_tile_px))):
+            try:
+                cmds.optionVar(fv=(name, val))
+            except Exception:
+                pass
+        cls._apply_uv_settings()
+        if cls._running and run:
+            for mco in cls.objects.values():
+                for key in ("uv_texel_density", "uv_padding"):
+                    chk = mco.checkers.get(key)
+                    if chk is not None:
+                        chk._ran = False
+                mco.snapshot = None
             cls.run_all()
 
     @classmethod
@@ -727,7 +892,13 @@ class MayaCheck:
     def refresh_objects(cls) -> None:
         """Populate tracked objects based on the current scope."""
         if cls.scope == _SCOPE_SCENE:
-            targets = _all_mesh_transforms()
+            targets = _all_mesh_transforms(skip_hidden=cls.skip_hidden)
+        elif cls.scope == _SCOPE_COLLECTION:
+            targets = _collection_mesh_transforms(skip_hidden=cls.skip_hidden)
+            target_set = set(targets)
+            for t in list(cls.objects.keys()):
+                if t not in target_set:
+                    del cls.objects[t]
         else:  # SELECTED
             targets = cmds.ls(selection=True, long=True, type='transform') or []
             # SELECTED mirrors the current selection EXACTLY: objects that
@@ -803,7 +974,10 @@ class MayaCheck:
             cls._uv_padding_tile_stats = {}
             return
         try:
-            findings, stats = _padding_scene.run_scene_padding(snaps)
+            findings, stats = _padding_scene.run_scene_padding(
+                snaps, tex_size=cls.uv_tex_size,
+                shell_px=cls.uv_padding_shell_px,
+                tile_px=cls.uv_padding_tile_px)
         except Exception as e:
             alog("Global UV padding error: %s" % e)
             cls._uv_padding_tile_stats = {}
@@ -945,11 +1119,15 @@ class MayaCheck:
 
     @classmethod
     def apply_startup_options(cls) -> None:
-        """Workstation flag from optionVars: a curator machine opens the
+        """Workstation flags from optionVars: a curator machine opens the
         panel in Coordinator Mode. Called from ui.launch()."""
         try:
             if int(cmds.optionVar(query="stukachStartCoordinator") or 0):
                 cls.set_coordinator_mode(True)
+        except Exception:
+            pass
+        try:
+            cls.load_prefs()
         except Exception:
             pass
 
@@ -1603,7 +1781,7 @@ th{{background:#2a2a2a}}.meta{{margin-bottom:20px}}.status{{font-weight:bold;fon
             return   # guard: re-entrant SelectionChanged (select inside run) = freeze
         # Only SELECTED scope reacts to the active selection changing — SCENE
         # scope already covers everything and would just churn on every pick.
-        if cls.scope == _SCOPE_SELECTED:
+        if cls.scope in (_SCOPE_SELECTED, _SCOPE_COLLECTION):
             cls._in_selection_callback = True
             try:
                 cls.refresh_objects()

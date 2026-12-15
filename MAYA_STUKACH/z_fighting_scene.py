@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import numpy as np
 from stukach_core.checks import zfight as _core_zf
+from stukach_core.checks import uv as _core_uv
 
 # Blender: ZFighting.set_datas -> threshold = 0.0001 / sl (sl = meters per
 # Blender unit), eps_normal = 0.99, _MAX_FACES_INTRA = 200_000.
@@ -36,6 +37,127 @@ def threshold_in_scene_units(meters_per_scene_unit: float) -> float:
     if not (scale > 0.0) or not np.isfinite(scale):
         scale = 1.0
     return Z_FIGHT_CENTROID_DIST_M / scale
+
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _cross3(a, b):
+    return (a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0])
+
+
+def _dot3(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _poly_tris_3d(points, verts):
+    pts = [points[v] for v in verts]
+    pts = [(float(p[0]), float(p[1]), float(p[2])) for p in pts]
+    return [(pts[0], pts[i], pts[i + 1]) for i in range(1, len(pts) - 1)]
+
+
+def _planar_tris_overlap(t1, t2, n):
+    nl = _dot3(n, n) ** 0.5
+    if nl < 1e-15:
+        return False
+    n = (n[0] / nl, n[1] / nl, n[2] / nl)
+    if abs(n[0]) <= abs(n[1]) and abs(n[0]) <= abs(n[2]):
+        ax = (1.0, 0.0, 0.0)
+    elif abs(n[1]) <= abs(n[2]):
+        ax = (0.0, 1.0, 0.0)
+    else:
+        ax = (0.0, 0.0, 1.0)
+    u = _cross3(n, ax)
+    ul = _dot3(u, u) ** 0.5
+    if ul < 1e-12:
+        return False
+    u = (u[0] / ul, u[1] / ul, u[2] / ul)
+    v = _cross3(n, u)
+
+    def flat(t):
+        out = []
+        for p in t:
+            out.append((_dot3(p, u), _dot3(p, v)))
+        return tuple(out)
+
+    return _core_uv._uv_tris_truly_overlap(flat(t1), flat(t2))
+
+
+def _seg_tri_hit(p0, p1, a, b, c, eps=1e-7):
+    # Strict interior crossing only: faces touching along a shared geometric
+    # edge/vertex with duplicate vertex indices must not count as z-fighting
+    # (Blender BVHTree.overlap parity).
+    d = _sub(p1, p0)
+    e1 = _sub(b, a)
+    e2 = _sub(c, a)
+    h = _cross3(d, e2)
+    det = _dot3(e1, h)
+    if abs(det) < eps:
+        return False
+    f = _sub(p0, a)
+    inv = 1.0 / det
+    u = _dot3(f, h) * inv
+    if u <= eps or u >= 1.0 - eps:
+        return False
+    q = _cross3(f, e1)
+    v = _dot3(d, q) * inv
+    if v <= eps or u + v >= 1.0 - eps:
+        return False
+    t = _dot3(e2, q) * inv
+    return eps < t < 1.0 - eps
+
+
+def _tri_tri_overlap_3d(t1, t2, eps=1e-9):
+    """True if two 3D triangles intersect (Blender BVHTree.overlap parity)."""
+    a, b, c = t1
+    d, e, f = t2
+    n1 = _cross3(_sub(b, a), _sub(c, a))
+    n2 = _cross3(_sub(e, d), _sub(f, d))
+    n1l = _dot3(n1, n1) ** 0.5
+    n2l = _dot3(n2, n2) ** 0.5
+    if n1l < 1e-15 or n2l < 1e-15:
+        return False
+    d0 = _dot3(_sub(d, a), n1)
+    d1 = _dot3(_sub(e, a), n1)
+    d2 = _dot3(_sub(f, a), n1)
+    if (d0 > eps and d1 > eps and d2 > eps) or (
+            d0 < -eps and d1 < -eps and d2 < -eps):
+        return False
+    e0 = _dot3(_sub(a, d), n2)
+    e1 = _dot3(_sub(b, d), n2)
+    e2 = _dot3(_sub(c, d), n2)
+    if (e0 > eps and e1 > eps and e2 > eps) or (
+            e0 < -eps and e1 < -eps and e2 < -eps):
+        return False
+    if abs(d0) <= eps and abs(d1) <= eps and abs(d2) <= eps:
+        return _planar_tris_overlap(t1, t2, n1)
+    for u, v in ((a, b), (b, c), (c, a)):
+        if _seg_tri_hit(u, v, d, e, f, eps):
+            return True
+    for u, v in ((d, e), (e, f), (f, d)):
+        if _seg_tri_hit(u, v, a, b, c, eps):
+            return True
+    return False
+
+
+def faces_geometrically_overlap(points, verts_a, verts_b, normal=None):
+    """Blender BVHTree.overlap parity: actual 3D triangle intersection.
+
+    Coplanar duplicates use the strict 2D overlap test; non-coplanar faces
+    use edge-vs-triangle crossing so parallel offset faces are NOT flagged.
+    """
+    tris_a = _poly_tris_3d(points, verts_a)
+    tris_b = _poly_tris_3d(points, verts_b)
+    if not tris_a or not tris_b:
+        return False
+    for ta in tris_a:
+        for tb in tris_b:
+            if _tri_tri_overlap_3d(ta, tb):
+                return True
+    return False
 
 
 def find_intra_bad_faces(snap, threshold: float,
@@ -110,7 +232,22 @@ def find_intra_bad_faces(snap, threshold: float,
     bad = set()
     vsets = {}
     face_verts = snap.face_verts
+    points = snap.points
     pair_tests = 0
+
+    def face_pos_set(oi):
+        # Maya meshes arrive from FBX with split vertices at seams, so
+        # index-shared adjacency misses neighbouring faces that are welded in
+        # Blender. Match Blender by treating equal vertex positions as shared.
+        s = vsets.get(oi)
+        if s is None:
+            s = set()
+            for vi in face_verts[oi]:
+                p = points[vi]
+                s.add((round(float(p[0]), 7), round(float(p[1]), 7),
+                       round(float(p[2]), 7)))
+            vsets[oi] = s
+        return s
 
     if cells_in_span < (1 << 62):
         ec = (((cells[:, 0] - lo[0]) * span[1]
@@ -194,13 +331,17 @@ def find_intra_bad_faces(snap, threshold: float,
                             oj = int(fid[pj])
                             if oi == oj:
                                 continue
-                            si = vsets.get(oi)
-                            if si is None:
-                                si = vsets[oi] = set(face_verts[oi])
-                            sj = vsets.get(oj)
-                            if sj is None:
-                                sj = vsets[oj] = set(face_verts[oj])
-                            if si.isdisjoint(sj):
+                            si = face_pos_set(oi)
+                            sj = face_pos_set(oj)
+                            if si != sj and not si.isdisjoint(sj):
+                                continue
+                            # BVHTree.overlap in Blender only reports faces
+                            # whose geometry actually intersects: parallel
+                            # near-coplanar faces within 0.1 mm but not
+                            # touching are not z-fighting.
+                            if faces_geometrically_overlap(
+                                    points, face_verts[oi],
+                                    face_verts[oj], normals[pi]):
                                 bad.add(oi)
                                 bad.add(oj)
                 offset0 = offset1
@@ -229,13 +370,13 @@ def find_intra_bad_faces(snap, threshold: float,
                         oi, oj = int(fid[pi]), int(fid[pj])
                         if oi == oj:
                             continue
-                        si = vsets.get(oi)
-                        if si is None:
-                            si = vsets[oi] = set(face_verts[oi])
-                        sj = vsets.get(oj)
-                        if sj is None:
-                            sj = vsets[oj] = set(face_verts[oj])
-                        if si.isdisjoint(sj):
+                        si = face_pos_set(oi)
+                        sj = face_pos_set(oj)
+                        if si != sj and not si.isdisjoint(sj):
+                            continue
+                        if faces_geometrically_overlap(
+                                points, face_verts[oi],
+                                face_verts[oj], normals[pi]):
                             bad.add(oi)
                             bad.add(oj)
     return sorted(bad)

@@ -581,6 +581,31 @@ class _CategoryBox(QtWidgets.QFrame):
         self._uv_padding_stats_label.setToolTip(
             "Per-UDIM UV padding statistics from the cross-object pass")
         outer.addWidget(self._uv_padding_stats_label)
+        # ── UV quick settings (Blender parity: tex size / TD / padding px) ──
+        self._uv_cfg_edits = {}
+        for row_def, pairs in enumerate((
+                (("Tex", "tex", "Texture size in px (TD + UV padding)", 52),
+                 ("TD±%", "tol", "Texel density tolerance, fraction (0.2 = 20%)", 44),
+                 ("TD", "target", "Target texel density, px/cm (0 = off)", 44)),
+                (("Shell", "shell", "UV padding shell distance, px", 44),
+                 ("Tile", "tile", "UV padding tile border distance, px", 44)))):
+            cfg = QtWidgets.QHBoxLayout()
+            cfg.setContentsMargins(0, 0, 0, 0)
+            cfg.setSpacing(_px(3))
+            if row_def == 1:
+                cfg.addStretch()
+            for label, key, tip, width in pairs:
+                lbl = QtWidgets.QLabel(label)
+                lbl.setStyleSheet("color: #909090; font-size: %dpx;" % max(1, _FONT_PX - 2))
+                cfg.addWidget(lbl)
+                ed = QtWidgets.QLineEdit()
+                ed.setFixedHeight(_BTN_H_SM)
+                ed.setFixedWidth(_px(width))
+                ed.setToolTip(tip)
+                ed.editingFinished.connect(self._on_uv_settings_edited)
+                cfg.addWidget(ed)
+                self._uv_cfg_edits[key] = ed
+            outer.addLayout(cfg)
         lay = QtWidgets.QHBoxLayout()
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(_px(3))
@@ -689,8 +714,29 @@ class _CategoryBox(QtWidgets.QFrame):
                 % (target, renamed, deleted), pos="topCenter", fade=True)
         mc.run_all()
 
+    def _on_uv_settings_edited(self) -> None:
+        try:
+            e = self._uv_cfg_edits
+            _manager.MayaCheck.set_uv_settings(
+                tex_size=int(float(e["tex"].text() or 4096)),
+                td_target=float(e["target"].text() or 0.0),
+                td_tolerance=float(e["tol"].text() or 0.20),
+                padding_shell_px=int(float(e["shell"].text() or 16)),
+                padding_tile_px=int(float(e["tile"].text() or 8)))
+            self._refresh_uv_names_summary()
+        except Exception:
+            pass
+
     def _refresh_uv_names_summary(self) -> None:
         mc = _manager.MayaCheck
+        if getattr(self, "_uv_cfg_edits", None):
+            vals = (("tex", mc.uv_tex_size), ("tol", mc.uv_td_tolerance),
+                    ("target", mc.uv_td_target), ("shell", mc.uv_padding_shell_px),
+                    ("tile", mc.uv_padding_tile_px))
+            for key, val in vals:
+                ed = self._uv_cfg_edits.get(key)
+                if ed is not None and not ed.hasFocus():
+                    ed.setText(("%g" % val) if isinstance(val, float) else str(val))
         from collections import Counter
         names = Counter()
         for t in mc.objects:
@@ -1436,14 +1482,18 @@ class StukachPanel(QtWidgets.QWidget):
         self._scope_group = QtWidgets.QButtonGroup(self)
         self._scope_group.setExclusive(True)
         self._scope_scene_btn = QtWidgets.QPushButton("Scene")
+        self._scope_collection_btn = QtWidgets.QPushButton("Collection")
+        self._scope_collection_btn.setToolTip(
+            "Validate meshes in the display layer / namespace of the selected object")
         self._scope_selected_btn = QtWidgets.QPushButton("Selected")
-        for btn in (self._scope_scene_btn, self._scope_selected_btn):
+        for btn in (self._scope_scene_btn, self._scope_collection_btn, self._scope_selected_btn):
             btn.setCheckable(True)
             btn.setFixedHeight(_BTN_H)
             self._scope_group.addButton(btn)
             scope_row.addWidget(btn, stretch=1)
         self._scope_scene_btn.setChecked(True)
         self._scope_scene_btn.clicked.connect(lambda: self._on_scope_changed("SCENE"))
+        self._scope_collection_btn.clicked.connect(lambda: self._on_scope_changed("COLLECTION"))
         self._scope_selected_btn.clicked.connect(lambda: self._on_scope_changed("SELECTED"))
         self._clear_btn = QtWidgets.QPushButton("✕ Clear")
         self._clear_btn.setFixedHeight(_BTN_H)
@@ -1767,12 +1817,17 @@ class StukachPanel(QtWidgets.QWidget):
         coord_scope_row = QtWidgets.QHBoxLayout()
         coord_scope_row.setSpacing(_px(2))
         self._coord_scope_scene_btn = QtWidgets.QPushButton("Scene")
+        self._coord_scope_collection_btn = QtWidgets.QPushButton("Collection")
+        self._coord_scope_collection_btn.setToolTip(
+            "Validate meshes in the display layer / namespace of the selected object")
         self._coord_scope_selected_btn = QtWidgets.QPushButton("Selected")
-        for btn in (self._coord_scope_scene_btn, self._coord_scope_selected_btn):
+        for btn in (self._coord_scope_scene_btn, self._coord_scope_collection_btn, self._coord_scope_selected_btn):
             btn.setCheckable(True)
             btn.setFixedHeight(_BTN_H)
             if btn is self._coord_scope_scene_btn:
                 btn.clicked.connect(lambda: self._on_scope_changed("SCENE"))
+            elif btn is self._coord_scope_collection_btn:
+                btn.clicked.connect(lambda: self._on_scope_changed("COLLECTION"))
             else:
                 btn.clicked.connect(lambda: self._on_scope_changed("SELECTED"))
             coord_scope_row.addWidget(btn, stretch=1)
@@ -1948,7 +2003,12 @@ class StukachPanel(QtWidgets.QWidget):
                     for box in self._category_boxes.values():
                         box.refresh()
                     self._refresh_preset_combo()
-            scope = "SCENE" if self._scope_scene_btn.isChecked() else "SELECTED"
+            if self._scope_scene_btn.isChecked():
+                scope = "SCENE"
+            elif self._scope_collection_btn.isChecked():
+                scope = "COLLECTION"
+            else:
+                scope = "SELECTED"
             _manager.MayaCheck.scope = scope
             _manager.MayaCheck.set_overlay_enabled(self._overlay_cb.isChecked())
             _manager.MayaCheck.start(ui_callback=self.refresh)
@@ -1981,6 +2041,9 @@ class StukachPanel(QtWidgets.QWidget):
         a_lock = menu.addAction("Coordinator Lock (hide fixes)")
         a_lock.setCheckable(True)
         a_lock.setChecked(bool(cmds.optionVar(query="stukachCoordinatorLock")))
+        a_skip = menu.addAction("Skip Hidden Objects")
+        a_skip.setCheckable(True)
+        a_skip.setChecked(bool(getattr(_manager.MayaCheck, "skip_hidden", False)))
         act = menu.exec_(self._opts_btn.mapToGlobal(
             self._opts_btn.rect().bottomLeft()))
         if act is a_start:
@@ -1992,6 +2055,8 @@ class StukachPanel(QtWidgets.QWidget):
             elif cmds.optionVar(exists="stukachCoordinatorLock"):
                 cmds.optionVar(remove="stukachCoordinatorLock")
             _manager.MayaCheck._notify_ui()
+        elif act is a_skip:
+            _manager.MayaCheck.set_skip_hidden(a_skip.isChecked())
 
     def _on_live_toggled(self) -> None:
         _manager.MayaCheck.set_live(self._mode_live_btn.isChecked())
@@ -2341,17 +2406,19 @@ class StukachPanel(QtWidgets.QWidget):
                         parent_layout.insertWidget(insert_at + i, box)
                     box.setVisible(True)   # setParent(None) hides the widget
 
-        # scope buttons on both pages
-        scene_checked = (mc.scope == "SCENE")
-        for scene_btn, selected_btn in (
-                (self._scope_scene_btn, self._scope_selected_btn),
-                (self._coord_scope_scene_btn, self._coord_scope_selected_btn)):
-            scene_btn.blockSignals(True)
-            selected_btn.blockSignals(True)
-            scene_btn.setChecked(scene_checked)
-            selected_btn.setChecked(not scene_checked)
-            scene_btn.blockSignals(False)
-            selected_btn.blockSignals(False)
+        # scope buttons on both pages (Scene / Collection / Selected)
+        for scene_btn, coll_btn, selected_btn in (
+                (self._scope_scene_btn, self._scope_collection_btn,
+                 self._scope_selected_btn),
+                (self._coord_scope_scene_btn, self._coord_scope_collection_btn,
+                 self._coord_scope_selected_btn)):
+            for btn in (scene_btn, coll_btn, selected_btn):
+                btn.blockSignals(True)
+            scene_btn.setChecked(mc.scope == "SCENE")
+            coll_btn.setChecked(mc.scope == "COLLECTION")
+            selected_btn.setChecked(mc.scope == "SELECTED")
+            for btn in (scene_btn, coll_btn, selected_btn):
+                btn.blockSignals(False)
 
         # checkpoint hint
         restored = mc._checkpoint_restored

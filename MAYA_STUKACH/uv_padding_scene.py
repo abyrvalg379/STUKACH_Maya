@@ -15,16 +15,18 @@ UV_PADDING_TILE_PX = 8
 UV_PADDING_MAX_POLYS = 50_000
 
 
-def run_scene_padding(snaps):
+def run_scene_padding(snaps, tex_size=None, shell_px=None, tile_px=None,
+                      max_polys=None):
     """Run core cross-object uv_padding over {owner: MeshSnapshot}."""
     if not snaps:
         return {}, {}
     return _core_uv.check_uv_padding_scene(
         snaps,
-        tex_size=UV_PADDING_TEX_SIZE,
-        shell_px=UV_PADDING_SHELL_PX,
-        tile_px=UV_PADDING_TILE_PX,
-        max_polys=UV_PADDING_MAX_POLYS,
+        tex_size=UV_PADDING_TEX_SIZE if tex_size is None else int(tex_size),
+        shell_px=UV_PADDING_SHELL_PX if shell_px is None else int(shell_px),
+        tile_px=UV_PADDING_TILE_PX if tile_px is None else int(tile_px),
+        max_polys=(UV_PADDING_MAX_POLYS if max_polys is None
+                   else int(max_polys)),
     )
 
 
