@@ -22,6 +22,7 @@ import stukach_core as _core   # vendored DCC-free core
 import maya.api.OpenMaya as om
 
 from . import uv_padding_scene as _padding_scene
+from . import z_fighting_scene as _zfight_scene
 
 
 # ─── helpers ──────────────────────────────────────────────────────────────────
@@ -191,55 +192,9 @@ class NonManifold(SnapshotCheck):
     severity = "BLOCKER"
 
     def run_snapshot(self, snap):
-        ve = snap.vert_edges()
-        vf = snap.vert_faces()
-        ef = snap.edge_faces()
-
-        # 1) Non-manifold edges: shared by more than 2 faces
-        bad_edges = []
-        for eid, conn in enumerate(snap.edge_conn):
-            if conn > 2:
-                bad_edges.append(snap.shape + ".e[%d]" % eid)
-
-        # 2) Non-contiguous vertex fans: faces around a vertex must form one
-        #    continuous fan — walk it via shared edges. A split fan catches
-        #    "two mesh islands sharing one vertex" (Blender's Select
-        #    Non-Manifold parity).
-        bad_verts = []
-        for v, f_ids in vf.items():
-            e_ids = ve.get(v, ())
-            if len(f_ids) > 1 and len(e_ids) > 1:
-                fset = set(f_ids)
-                adj = {}
-                for f in f_ids:
-                    adj[f] = set()
-                for e in e_ids:
-                    shared = [f for f in ef.get(e, ()) if f in fset]
-                    for i in range(len(shared)):
-                        for j in range(i + 1, len(shared)):
-                            adj[shared[i]].add(shared[j])
-                            adj[shared[j]].add(shared[i])
-                visited = {f_ids[0]}
-                queue = [f_ids[0]]
-                while queue:
-                    cur = queue.pop()
-                    for nb in adj[cur]:
-                        if nb not in visited:
-                            visited.add(nb)
-                            queue.append(nb)
-                if len(visited) < len(f_ids):
-                    bad_verts.append(v)
-
-        # 3) Lamina faces (duplicate/overlapping) — same data the Lamina
-        #    check uses; want_lamina covers non_manifold too (see manager).
-        bad_faces = [snap.shape + ".f[%d]" % fi
-                     for fi, is_lam in enumerate(snap.face_lamina) if is_lam]
-
-        # 4) Isolated vertices (0 connected edges): verts referenced by
-        #    nothing (not in any face, not in any edge)
-        referenced = set(ve.keys()) | set(vf.keys())
-        iso = [v for v in range(len(snap.points)) if v not in referenced]
-
+        # The core rule owns the verdict (edges shared by >2 faces + wire
+        # metric); the old local fan/lamina/isolated walks were dead code and
+        # dominated the per-object pass.
         _absorb(self, snap, _core.topology.check_non_manifold(snap))
 
 
@@ -374,19 +329,23 @@ class UVUDIMReady(SnapshotCheck):
     severity = "INFO"
 
     def run_snapshot(self, snap):
-        coords = set()
-        for uvs in snap.face_uvs:
-            if uvs is None:
-                continue
-            for i in range(0, len(uvs) - 1, 2):
-                coords.add((round(uvs[i], 9), round(uvs[i + 1], 9)))
-        bad_count = sum(
-            1 for u, v in coords
-            if not (0.0 <= u <= 10.0 and 0.0 <= v <= 10.0)
-        )
-        if bad_count:
-            self._count = bad_count
-            self.metric_text = f"{bad_count} UV coords outside UDIM range"
+        import numpy as np
+        chunks = [np.asarray(uvs, dtype=np.float64).reshape(-1, 2)
+                  for uvs in snap.face_uvs if uvs]
+        if not chunks:
+            return
+        arr = np.concatenate(chunks, axis=0)
+        if arr.size == 0:
+            return
+        r = np.round(arr, 9)
+        r = np.where(r == 0.0, 0.0, r)
+        bad_mask = ~((r[:, 0] >= 0.0) & (r[:, 0] <= 10.0)
+                     & (r[:, 1] >= 0.0) & (r[:, 1] <= 10.0))
+        if not bool(bad_mask.any()):
+            return
+        bad_count = int(np.unique(r[bad_mask], axis=0).shape[0])
+        self._count = bad_count
+        self.metric_text = f"{bad_count} UV coords outside UDIM range"
 
 
 class UVUDIMBounds(SnapshotCheck):
@@ -841,94 +800,77 @@ class UVPadding(SnapshotCheck):
         _absorb(self, snap, finding)
 
 
-# ─── Z-FIGHTING (ported from Blender) ────────────────────────────────────────
+# ─── Z-FIGHTING (Blender parity: intra + scene inter pass) ───────────────────
 
-_Z_FIGHT_MAX_FACES_INTRA = 100_000
-_Z_FIGHT_MAX_FACES_INTER = 300_000
-_Z_FIGHT_NORMAL_DOT = 0.99     # coplanar threshold (signed dot product)
-_Z_FIGHT_CENTROID_DIST = 0.001  # 1mm world-space centroid distance
+_Z_FIGHT_MAX_FACES_INTRA = _zfight_scene.Z_FIGHT_MAX_FACES_INTRA
+_Z_FIGHT_MAX_FACES_INTER = _zfight_scene.Z_FIGHT_MAX_TOTAL_FACES_INTER
+_Z_FIGHT_NORMAL_DOT = _zfight_scene.Z_FIGHT_NORMAL_DOT
+_Z_FIGHT_CENTROID_DIST_M = _zfight_scene.Z_FIGHT_CENTROID_DIST_M
 
 
 class ZFighting(SnapshotCheck):
-    """Detect coplanar overlapping faces — intra-object.
+    """Coplanar overlapping faces — intra-object + injected inter-object.
 
-    Ported from Blender's ZFighting checker: spatial hash + normal +
-    adjacency + centroid filters to eliminate false positives. Centroids are
-    hashed in WORLD space (like the old iterator version, via the snapshot's
-    world matrix); normals are Newell's from object-space snapshot points."""
+    Intra detection is the vectorised numpy spatial hash in
+    z_fighting_scene.find_intra_bad_faces (same filters as Blender: same
+    winding > 0.99, non-adjacent by vertex, centroid gate 0.1 mm physical).
+    The manager's scene pass injects cross-object pairs via
+    add_inter_results(); metric mirrors Blender: "Z-Fight: N self + M inter".
+    """
     severity = "BLOCKER"
 
-    def run_snapshot(self, snap):
-        n_faces = len(snap.face_verts)
-        if n_faces < 2 or n_faces > _Z_FIGHT_MAX_FACES_INTRA:
-            return
-        m = snap.world_matrix
+    def __init__(self):
+        super().__init__()
+        self._intra_faces = set()
+        self._inter_faces = set()
+        self._inter_names = set()
+        self._zf_shape = ""
 
-        def to_world(p):
-            x, y, z = p
-            return (m[0] * x + m[4] * y + m[8] * z + m[12],
-                    m[1] * x + m[5] * y + m[9] * z + m[13],
-                    m[2] * x + m[6] * y + m[10] * z + m[14])
+    def reset(self):
+        super().reset()
+        self._intra_faces = set()
+        self._inter_faces = set()
+        self._inter_names = set()
 
-        centroids = []
-        normals = []
-        for verts in snap.face_verts:
-            cx = cy = cz = 0.0
-            for v in verts:
-                p = snap.points[v]
-                cx += p[0]; cy += p[1]; cz += p[2]
-            centroids.append(to_world((cx / len(verts), cy / len(verts),
-                                       cz / len(verts))))
-            normals.append(_newell_normal(snap.points, verts))
-
-        face_vsets = [set(verts) for verts in snap.face_verts]
-
-        from collections import defaultdict
-        cell_size = 0.05  # 5cm grid
-        grid = defaultdict(list)
-        for fi, (cx, cy, cz) in enumerate(centroids):
-            key = (int(cx / cell_size), int(cy / cell_size), int(cz / cell_size))
-            grid[key].append(fi)
-
-        thr_sq = _Z_FIGHT_CENTROID_DIST ** 2
-        bad = set()
-        checked = set()
-        for (gx, gy, gz), faces_in_cell in grid.items():
-            neighbors = []
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    for dz in (-1, 0, 1):
-                        neighbors.extend(grid.get((gx + dx, gy + dy, gz + dz), []))
-            for i_idx in range(len(faces_in_cell)):
-                fi = faces_in_cell[i_idx]
-                for fj in neighbors:
-                    if fj <= fi:
-                        continue
-                    pair = (fi, fj)
-                    if pair in checked:
-                        continue
-                    checked.add(pair)
-
-                    ni, nj = normals[fi], normals[fj]
-                    dot = ni[0] * nj[0] + ni[1] * nj[1] + ni[2] * nj[2]
-                    if dot < _Z_FIGHT_NORMAL_DOT:
-                        continue
-
-                    if face_vsets[fi] & face_vsets[fj]:
-                        continue
-
-                    ci, cj = centroids[fi], centroids[fj]
-                    dx = ci[0] - cj[0]
-                    dy = ci[1] - cj[1]
-                    dz = ci[2] - cj[2]
-                    if dx * dx + dy * dy + dz * dz > thr_sq:
-                        continue
-
-                    bad.add(fi)
-                    bad.add(fj)
-
-        self._bad_components = [snap.shape + ".f[%d]" % fi for fi in sorted(bad)]
+    def _rebuild(self):
+        bad = sorted(self._intra_faces | self._inter_faces)
+        self._bad_components = [self._zf_shape + ".f[%d]" % fi for fi in bad]
         self._count = len(bad)
+        parts = []
+        if self._intra_faces:
+            parts.append("%d self" % len(self._intra_faces))
+        if self._inter_faces:
+            parts.append("%d inter (%s)" % (
+                len(self._inter_faces), ", ".join(sorted(self._inter_names))))
+        self.metric_text = ("Z-Fight: " + " + ".join(parts)) if parts else ""
+
+    def run_snapshot(self, snap):
+        self._zf_shape = snap.shape
+        self._intra_faces = set()
+        self._inter_faces = set()
+        self._inter_names = set()
+        try:
+            scale = _maya_linear_scale()
+        except Exception:
+            scale = 1.0
+        thr = _zfight_scene.threshold_in_scene_units(scale)
+        bad = _zfight_scene.find_intra_bad_faces(
+            snap, thr, normal_dot=_Z_FIGHT_NORMAL_DOT,
+            max_faces=_Z_FIGHT_MAX_FACES_INTRA)
+        self._intra_faces = set(bad)
+        self._rebuild()
+
+    def clear_inter_results(self):
+        if not self._inter_faces and not self._inter_names:
+            return
+        self._inter_faces = set()
+        self._inter_names = set()
+        self._rebuild()
+
+    def add_inter_results(self, face_indices, other_name):
+        self._inter_faces.update(int(i) for i in face_indices)
+        self._inter_names.add(str(other_name))
+        self._rebuild()
 
 
 # ─── MODIFIER STACK (ported from Blender) ─────────────────────────────────────

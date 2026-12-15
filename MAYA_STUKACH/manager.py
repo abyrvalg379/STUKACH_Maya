@@ -26,6 +26,7 @@ from . import core as _core
 from . import overlay as _overlay
 from . import sanitizer as _sanitizer
 from . import uv_padding_scene as _padding_scene
+from . import z_fighting_scene as _zfight_scene
 from .snapshot import build_snapshot, build_scene_ctx
 
 # Single source of truth for the panel header, reports and debug info
@@ -162,9 +163,12 @@ class MayaCheckObject:
             # Skip checkers whose data dependency hasn't changed
             # BUT always re-run if checker hasn't been run yet (just re-enabled)
             if not force and checker._ran:
-                if key in _TOPOLOGY_CHECKS and not topo_dirty:
+                if key == "z_fighting":
+                    if not topo_dirty and not xform_dirty:
+                        continue
+                elif key in _TOPOLOGY_CHECKS and not topo_dirty:
                     continue
-                if key in _TRANSFORM_CHECKS and not xform_dirty:
+                elif key in _TRANSFORM_CHECKS and not xform_dirty:
                     continue
             try:
                 if isinstance(checker, _core.SnapshotCheck):
@@ -813,11 +817,56 @@ class MayaCheck:
         )
 
     @classmethod
+    def _run_global_z_fighting(cls) -> None:
+        """Cross-object Z-fighting after the per-object pass (Blender parity).
+
+        Collects snapshots of tracked objects with z_fighting enabled, runs
+        the vendored core scene rule once and injects per-pair faces back into
+        each ZFighting checker. Stale inter results are cleared on every
+        tracked checker first, so disabled/skipped objects do not keep old
+        cross-object findings."""
+        tracked = []
+        for transform, mco in cls.objects.items():
+            checker = mco.checkers.get("z_fighting")
+            if checker is not None:
+                tracked.append((transform, mco, checker))
+        if not tracked:
+            return
+        if not cls._running or not cls._enabled_checks.get("z_fighting"):
+            for _t, _m, checker in tracked:
+                clear = getattr(checker, "clear_inter_results", None)
+                if clear is not None:
+                    clear()
+            return
+        targets = []
+        snaps = {}
+        for transform, mco, checker in tracked:
+            clear = getattr(checker, "clear_inter_results", None)
+            if clear is not None:
+                clear()
+            if not mco.enabled.get("z_fighting", False):
+                continue
+            snap = mco.snapshot
+            if snap is None:
+                continue
+            targets.append((transform, checker))
+            snaps[transform] = snap
+        if len(targets) < 2:
+            return
+        try:
+            thr = _zfight_scene.threshold_in_scene_units(_core._maya_linear_scale())
+            _findings, pairs = _zfight_scene.run_scene_z_fighting(snaps, thr)
+            _zfight_scene.apply_inter_pairs(targets, pairs)
+        except Exception as e:
+            alog("Global Z-fighting error: %s" % e)
+
+    @classmethod
     def run_object(cls, transform: str) -> None:
         mco = cls.objects.get(transform)
         if mco:
             mco.run_enabled()
             cls._run_global_uv_padding()
+            cls._run_global_z_fighting()
             _overlay.update(cls.objects)
             cls._notify_ui()
 
@@ -845,6 +894,7 @@ class MayaCheck:
                 alog("slow object %.1fs: %s" % (dt, t))
         if not cls._val_queue:
             cls._run_global_uv_padding()
+            cls._run_global_z_fighting()
         _overlay.update(cls.objects)
         cls._notify_ui()
         return not cls._val_queue
