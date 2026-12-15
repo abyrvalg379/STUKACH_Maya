@@ -4,7 +4,7 @@ Pipeline asset validator for Autodesk Maya. 44 checkers across 7 categories — 
 
 Part of the **STUKACH — Pipeline Asset Validation System**. The Blender version lives at [abyrvalg379/STUKACH](https://github.com/abyrvalg379/STUKACH).
 
-**Author:** Maksim Kovalev · **Version:** 1.4.1 · **License:** GPL-3.0
+**Author:** Maksim Kovalev · **Version:** 1.4.2 · **License:** GPL-3.0
 
 *Документация на русском: [README.ru.md](README.ru.md)*
 
