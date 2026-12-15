@@ -179,6 +179,18 @@ def _ensure_rule_locator(transform: str, rule: str, shape_full: str) -> Optional
         return None
 
 
+def _api_world_scale() -> float:
+    """Scene units -> Maya API world units (centimeters) for locator bbox."""
+    try:
+        from .snapshot import _internal_cm_per_scene_unit
+        factor = float(_internal_cm_per_scene_unit())
+        if factor > 0:
+            return factor
+    except Exception:
+        pass
+    return 1.0
+
+
 def _serialize_ids(components: List[str], id_type: str) -> str:
     """Extract indices from component strings: 'mesh.f[5]' -> '5'."""
     pattern = {"f": _FACE_RE, "e": _EDGE_RE, "vtx": _VTX_RE}.get(id_type)
@@ -232,6 +244,16 @@ def _vp2_update(objects: Dict[str, object], active_check: Optional[str] = None) 
     # ── one locator PER RULE: each rule paints its own components in its
     # own panel color (single-color-per-node architecture; a shared
     # locator forced one color over all rules)
+    # Hide stale per-rule locators first: a rule that became clean or was
+    # disabled must not leave old components/bbox painted in the viewport.
+    for loc in (cmds.ls(_LOCATOR_PREFIX + "*", type="stukachLocator") or []):
+        if "__" in loc.split("|")[-1]:
+            try:
+                cmds.setAttr(loc + ".drawEnabled", False)
+                cmds.setAttr(loc + ".drawBBox", False)
+            except Exception:
+                pass
+
     face_rules = ("ngons", "zero_area", "lamina", "z_fighting", "starlike",
                   "triangles", "missing_uvs", "face_aspect_ratio",
                   "uv_overlap", "uv_udim_bounds", "uv_material_udim",
@@ -240,6 +262,13 @@ def _vp2_update(objects: Dict[str, object], active_check: Optional[str] = None) 
                   "hard_edges")
     point_rules = ("duplicate_verts", "isolated_verts", "poles",
                    "symmetry_x", "symmetry_y", "symmetry_z")
+    # Whole-object checks have no component list; VP2 draws their bbox.
+    object_rules = ("non_applied_transform", "scale", "freeze_transform",
+                    "origin_at_zero", "construction_history", "delete_history",
+                    "uncentered_pivots", "parent_geometry",
+                    "obj_naming", "col_naming", "mat_numbering",
+                    "mat_suffix", "mat_assignment", "missing_textures",
+                    "unused_data")
 
     def _rule_components(checker):
         faces, edges, verts = [], [], []
@@ -281,6 +310,44 @@ def _vp2_update(objects: Dict[str, object], active_check: Optional[str] = None) 
             cmds.setAttr(loc + ".edgeHighlightColor", r, g, b, type="double3")
             cmds.setAttr(loc + ".pointColor", r, g, b, type="double3")
             cmds.setAttr(loc + ".drawEnabled", True)
+
+        bbox = None
+        for rule in object_rules:
+            if not _mc_enabled(rule):
+                continue
+            checker = mco.checkers.get(rule)
+            if checker is None or checker.count == 0:
+                continue
+            loc = _ensure_rule_locator(transform, rule, shape[0])
+            if not loc or not cmds.objExists(loc):
+                continue
+            if bbox is None:
+                try:
+                    bb = cmds.exactWorldBoundingBox(shape[0])
+                    factor = _api_world_scale()
+                    bbox = tuple(float(v) * factor for v in bb[:6])
+                except Exception:
+                    bbox = ()
+            if len(bbox) != 6:
+                continue
+            r, g, b = _hex_to_rgb(_CHECK_OVERLAY_COLORS.get(rule, "#FF00FF"))
+            try:
+                cmds.setAttr(loc + ".badFaces", "", type="string")
+                cmds.setAttr(loc + ".badEdges", "", type="string")
+                cmds.setAttr(loc + ".badVerts", "", type="string")
+                cmds.setAttr(loc + ".faceColor", r, g, b, type="double3")
+                cmds.setAttr(loc + ".edgeHighlightColor", r, g, b, type="double3")
+                cmds.setAttr(loc + ".pointColor", r, g, b, type="double3")
+                cmds.setAttr(loc + ".bboxMinX", bbox[0])
+                cmds.setAttr(loc + ".bboxMinY", bbox[1])
+                cmds.setAttr(loc + ".bboxMinZ", bbox[2])
+                cmds.setAttr(loc + ".bboxMaxX", bbox[3])
+                cmds.setAttr(loc + ".bboxMaxY", bbox[4])
+                cmds.setAttr(loc + ".bboxMaxZ", bbox[5])
+                cmds.setAttr(loc + ".drawBBox", True)
+                cmds.setAttr(loc + ".drawEnabled", True)
+            except Exception as e:
+                print("[STUKACH] VP2 object bbox error (%s): %s" % (rule, e))
 
 def _locator_color(mco, active_check: Optional[str]) -> tuple:
     """Resolve overlay color for one object: user override → Blender default → severity."""

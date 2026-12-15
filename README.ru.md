@@ -6,7 +6,7 @@
 
 *English documentation: [README.md](README.md)*
 
-**Автор:** Maksim Kovalev · **Версия:** 1.4.3 · **Лицензия:** GPL-3.0
+**Автор:** Maksim Kovalev · **Версия:** 1.4.4 · **Лицензия:** GPL-3.0
 
 ![STUKACH for Maya](screenshots/cover.png)
 
