@@ -34,6 +34,7 @@ from typing import Dict, Iterable, List, Optional, Set
 
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
+from contextlib import contextmanager
 
 # Display layers for the overview mode
 LAYER_BLOCKERS = "STUKACH_BLOCKERS"
@@ -57,6 +58,33 @@ _VTX_RE = re.compile(r"\.vtx\[(\d+)\]")
 # Module state
 _enabled: bool = True
 _active_check: Optional[str] = None   # key of the check currently in focus
+_undo_depth: int = 0
+
+
+@contextmanager
+def _undo_off():
+    """Run locator bookkeeping outside Maya's undo queue.
+
+    Nested calls are supported: only the outermost context toggles
+    undoInfo, so overlay attribute updates never become fake user undo steps
+    (Ctrl+Z must undo user work, not locator colours/bboxes).
+    """
+    global _undo_depth
+    if _undo_depth == 0:
+        try:
+            cmds.undoInfo(stateWithoutFlush=False)
+        except Exception:
+            pass
+    _undo_depth += 1
+    try:
+        yield
+    finally:
+        _undo_depth -= 1
+        if _undo_depth == 0:
+            try:
+                cmds.undoInfo(stateWithoutFlush=True)
+            except Exception:
+                pass
 
 # Backups so we leave the asset exactly as we found it on stop():
 #   { shape_full_path: (list_of_existing_colorsets, displayColors_before_bool) }
@@ -147,14 +175,12 @@ def _ensure_locator(transform: str, rule: str = "") -> Optional[str]:
         # undoInfo(swf=False/True): the node lives OUTSIDE the undo queue —
         # a user Ctrl+Z must NOT delete the overlay (live 2026-10-04: undo
         # wiped all locators and the viewport went dark)
-        cmds.undoInfo(stateWithoutFlush=False)
-        loc = cmds.createNode("stukachLocator", name=loc_name,
-                              skipSelect=True)
-        cmds.connectAttr("%s.worldMesh[0]" % shape, "%s.inputMesh" % loc)
-        cmds.undoInfo(stateWithoutFlush=True)
+        with _undo_off():
+            loc = cmds.createNode("stukachLocator", name=loc_name,
+                                  skipSelect=True)
+            cmds.connectAttr("%s.worldMesh[0]" % shape, "%s.inputMesh" % loc)
         return loc
     except Exception as e:
-        cmds.undoInfo(stateWithoutFlush=True)
         print("[STUKACH] VP2 locator create error: %s" % e)
         return None
 
@@ -166,15 +192,11 @@ def _ensure_rule_locator(transform: str, rule: str, shape_full: str) -> Optional
     if cmds.objExists(loc_name):
         return loc_name
     try:
-        # outside the undo queue (see _ensure_locator) — Ctrl+Z must not
-        # delete the overlay
-        cmds.undoInfo(stateWithoutFlush=False)
-        loc = cmds.createNode("stukachLocator", name=loc_name, skipSelect=True)
-        cmds.connectAttr("%s.worldMesh[0]" % shape_full, "%s.inputMesh" % loc)
-        cmds.undoInfo(stateWithoutFlush=True)
+        with _undo_off():
+            loc = cmds.createNode("stukachLocator", name=loc_name, skipSelect=True)
+            cmds.connectAttr("%s.worldMesh[0]" % shape_full, "%s.inputMesh" % loc)
         return loc
     except Exception as e:
-        cmds.undoInfo(stateWithoutFlush=True)
         print("[STUKACH] VP2 per-rule locator create error: %s" % e)
         return None
 
@@ -215,6 +237,12 @@ def _mc_enabled(check_key: str) -> bool:
 
 
 def _vp2_update(objects: Dict[str, object], active_check: Optional[str] = None) -> None:
+    """Update VP2 locators without polluting Maya's undo queue."""
+    with _undo_off():
+        _vp2_update_locked(objects, active_check)
+
+
+def _vp2_update_locked(objects: Dict[str, object], active_check: Optional[str] = None) -> None:
     """Update stukachLocator nodes with bad component data for VP2 drawing."""
     # Clean up locators for objects no longer tracked. Name-based: locator
     # names are derived from the transform ("stukach_loc_<name>"), which is
@@ -234,11 +262,9 @@ def _vp2_update(objects: Dict[str, object], active_check: Optional[str] = None) 
             keep = short
         if keep not in live_names:
             try:
-                cmds.undoInfo(stateWithoutFlush=False)
-                cmds.delete(loc)
-                cmds.undoInfo(stateWithoutFlush=True)
+                with _undo_off():
+                    cmds.delete(loc)
             except Exception:
-                cmds.undoInfo(stateWithoutFlush=True)
                 pass
 
     # ── one locator PER RULE: each rule paints its own components in its
@@ -397,11 +423,12 @@ def refresh_colors(objects: Dict[str, object], active_check: Optional[str] = Non
 
 def _vp2_clear() -> None:
     """Remove all stukachLocator nodes."""
-    for loc in (cmds.ls("stukach_loc_*", type="stukachLocator") or []):
-        try:
-            cmds.delete(loc)
-        except Exception:
-            pass
+    with _undo_off():
+        for loc in (cmds.ls("stukach_loc_*", type="stukachLocator") or []):
+            try:
+                cmds.delete(loc)
+            except Exception:
+                pass
 
 
 # Per-check colors (severity-based, like Blender's CHECK_SEVERITY colors)
@@ -458,22 +485,20 @@ def restore(snapshot: list) -> None:
         if not name or cmds.objExists(name):
             continue   # still alive — keep its current state
         try:
-            cmds.undoInfo(stateWithoutFlush=False)
-            loc = cmds.createNode("stukachLocator", name=name, skipSelect=True)
-            mesh = item.get("inputMesh")
-            if mesh and cmds.objExists(mesh):
-                cmds.connectAttr(mesh + ".worldMesh[0]", loc + ".inputMesh",
-                                 force=True)
-            cmds.setAttr(loc + ".badFaces", item["badFaces"], type="string")
-            cmds.setAttr(loc + ".badEdges", item["badEdges"], type="string")
-            cmds.setAttr(loc + ".badVerts", item["badVerts"], type="string")
-            fc = item["faceColor"]; cmds.setAttr(loc + ".faceColor", fc[0], fc[1], fc[2], type="double3")
-            ec = item["edgeColor"]; cmds.setAttr(loc + ".edgeHighlightColor", ec[0], ec[1], ec[2], type="double3")
-            pc = item["pointColor"]; cmds.setAttr(loc + ".pointColor", pc[0], pc[1], pc[2], type="double3")
-            cmds.setAttr(loc + ".drawEnabled", True)
-            cmds.undoInfo(stateWithoutFlush=True)
+            with _undo_off():
+                loc = cmds.createNode("stukachLocator", name=name, skipSelect=True)
+                mesh = item.get("inputMesh")
+                if mesh and cmds.objExists(mesh):
+                    cmds.connectAttr(mesh + ".worldMesh[0]", loc + ".inputMesh",
+                                     force=True)
+                cmds.setAttr(loc + ".badFaces", item["badFaces"], type="string")
+                cmds.setAttr(loc + ".badEdges", item["badEdges"], type="string")
+                cmds.setAttr(loc + ".badVerts", item["badVerts"], type="string")
+                fc = item["faceColor"]; cmds.setAttr(loc + ".faceColor", fc[0], fc[1], fc[2], type="double3")
+                ec = item["edgeColor"]; cmds.setAttr(loc + ".edgeHighlightColor", ec[0], ec[1], ec[2], type="double3")
+                pc = item["pointColor"]; cmds.setAttr(loc + ".pointColor", pc[0], pc[1], pc[2], type="double3")
+                cmds.setAttr(loc + ".drawEnabled", True)
         except Exception:
-            cmds.undoInfo(stateWithoutFlush=True)
             continue
 
 
