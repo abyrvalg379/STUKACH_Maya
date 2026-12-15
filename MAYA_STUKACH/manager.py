@@ -21,12 +21,14 @@ from typing import Dict, List, Optional
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
 
+from . import __version__ as _VERSION
 from . import core as _core
 from . import overlay as _overlay
+from . import sanitizer as _sanitizer
 from .snapshot import build_snapshot, build_scene_ctx
 
-# Single source of truth for the panel header, reports and debug info.
-_VERSION = "1.3.0"
+# Single source of truth for the panel header, reports and debug info
+# (MAYA_STUKACH.__version__, defined before ui imports this module).
 
 
 # ── session log (Blender parity: alog + ring buffer + %TEMP% file) ───────────
@@ -589,7 +591,11 @@ class MayaCheck:
             "want_area": "face_aspect_ratio" in wanted or "zero_area" in wanted,
             "want_lamina": "lamina" in wanted or "non_manifold" in wanted,
             "want_starlike": "starlike" in wanted,
-            "want_uvs": "missing_uvs" in wanted,
+            "want_uvs": bool(wanted & {
+                "missing_uvs", "uv_udim_ready", "uv_udim_bounds",
+                "uv_material_udim", "uv_overlap", "uv_stretch",
+                "uv_texel_density", "uv_micro_shell", "uv_padding",
+            }),
         }
         cls._val_queue = list(cls.objects.keys())
         if cls._val_queue:
@@ -1183,11 +1189,33 @@ th{{background:#2a2a2a}}.meta{{margin-bottom:20px}}.status{{font-weight:bold;fon
 
     # ── debug info (bug reports without crash logs) ──────────────────────────
 
+    @staticmethod
+    def _debug_name_masks():
+        """Scene object / shape / material names to mask in Debug Info."""
+        pairs = []
+        for node_type, tag in (("transform", "<object>"),
+                               ("mesh", "<mesh>")):
+            try:
+                for name in (cmds.ls(type=node_type, long=True) or []):
+                    pairs.append((name, tag))
+            except Exception:
+                pass
+        try:
+            for name in (cmds.ls(materials=True, long=True) or []):
+                pairs.append((name, "<material>"))
+        except Exception:
+            pass
+        for transform in cls.objects:
+            pairs.append((transform, "<object>"))
+        return _sanitizer.name_masks(pairs)
+
     @classmethod
     def get_debug_info(cls) -> str:
         import platform
         import sys
         active = [k for k, en in cls._enabled_checks.items() if en]
+        disabled = [k for k, en in cls._enabled_checks.items() if not en]
+        masks = cls._debug_name_masks()
         lines = [
             "STUKACH Maya debug info",
             "  STUKACH: %s" % _VERSION,
@@ -1201,11 +1229,13 @@ th{{background:#2a2a2a}}.meta{{margin-bottom:20px}}.status{{font-weight:bold;fon
                cls.total_warnings()),
             "  Isolating: %s" % cls.is_isolating(),
             "  Active checks (%d): %s" % (len(active), ", ".join(active)),
-            "  Scene: %s" % (cmds.file(query=True, sceneName=True) or "untitled"),
-            "  Log: %s" % _LOG_PATH,
-            "  Recent log:",
+            "  Disabled checks (%d): %s" % (len(disabled), ", ".join(disabled)),
+            "  Scene: <scene>",
+            "  Log: %s" % os.path.join("%TEMP%", os.path.basename(_LOG_PATH)),
+            "  Recent log (scene names masked):",
         ]
-        lines += ["    " + l for l in list(_LOG)[-40:]]
+        lines += ["    " + _sanitizer.sanitize_log_line(l, masks)
+                  for l in list(_LOG)[-40:]]
         return "\n".join(lines)
 
     # ── live mode (panel QTimer drives live_tick) ─────────────────────────────

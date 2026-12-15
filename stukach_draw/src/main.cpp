@@ -6,12 +6,16 @@
 #include <maya/MViewport2Renderer.h>
 #include <maya/MDrawRegistry.h>
 
+#ifndef STUKACH_VERSION
+#define STUKACH_VERSION "1.3.0"
+#endif
+
 // ── Registration macros (from MayaIntersectionMarker pattern) ────────────────
 
 #define REGISTER_LOCATOR_NODE(NODE)                                             \
     {                                                                           \
         MStatus _s;                                                             \
-        MFnPlugin pluginFn(obj, "STUKACH", "3.0", "Any", &_s);                 \
+        MFnPlugin pluginFn(obj, "STUKACH", STUKACH_VERSION, "Any", &_s);                 \
         if (_s) {                                                               \
             _s = pluginFn.registerNode(                                         \
                 NODE::typeName,                                                 \
@@ -40,7 +44,7 @@
 #define DEREGISTER_LOCATOR_NODE(NODE)                                           \
     {                                                                           \
         MStatus _s;                                                             \
-        MFnPlugin pluginFn(obj, "STUKACH", "3.0", "Any", &_s);                 \
+        MFnPlugin pluginFn(obj, "STUKACH", STUKACH_VERSION, "Any", &_s);                 \
         if (_s) {                                                               \
             _s = pluginFn.deregisterNode(NODE::id);                             \
             if (!_s) MGlobal::displayError(                                     \
@@ -65,7 +69,7 @@ MStatus initializePlugin(MObject obj)
     REGISTER_LOCATOR_NODE(StukachLocatorNode);
     REGISTER_DRAW_OVERRIDE(StukachLocatorNode, StukachDrawOverride);
 
-    MGlobal::displayInfo("[STUKACH] DrawOverride plugin loaded (v3.0)");
+    MGlobal::displayInfo("[STUKACH] DrawOverride plugin loaded (v" STUKACH_VERSION ")");
     return MS::kSuccess;
 }
 

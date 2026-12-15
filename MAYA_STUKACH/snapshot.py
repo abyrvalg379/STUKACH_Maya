@@ -78,6 +78,13 @@ def build_snapshot(dag_path: om.MDagPath, transform: str,
         edge_conn.append(edge_it.numConnectedFaces())
         edge_it.next()
 
+    # ── per-face material index (for uv_material_udim) ────────────────────────
+    try:
+        _shaders, face_mat = mesh.getConnectedShaders(0)
+        face_mat = [int(i) for i in face_mat]
+    except Exception:
+        face_mat = []
+
     # ── scene surroundings (cheap cmds queries, once per object) ──────────────
     layers = [
         l for l in (cmds.listConnections(transform, type="displayLayer") or [])
@@ -114,6 +121,7 @@ def build_snapshot(dag_path: om.MDagPath, transform: str,
         edges=edges,
         edge_smooth=edge_smooth,
         edge_conn=edge_conn,
+        face_mat=face_mat,
         uv_set_count=mesh.numUVSets,
         world_matrix=tuple(mat),
         rotate_pivot=tuple(rp),

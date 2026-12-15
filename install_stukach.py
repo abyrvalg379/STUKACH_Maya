@@ -12,6 +12,7 @@ What it does:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 import subprocess
@@ -32,6 +33,21 @@ except NameError:
     # drag&drop exec may not define __file__ - point STUKACH_MAYA_SRC at the
     # folder holding MAYA_STUKACH/ (the repository work/maya tree)
     _SRC_DIR = os.environ.get("STUKACH_MAYA_SRC", "")
+
+
+def _read_package_version() -> str:
+    """Read MAYA_STUKACH/__init__.py __version__ without importing the UI."""
+    path = os.path.join(_SRC_DIR, "MAYA_STUKACH", "__init__.py")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']',
+                          f.read(), re.MULTILINE)
+        return m.group(1) if m else "0.0.0"
+    except Exception:
+        return "0.0.0"
+
+
+_VERSION = _read_package_version()
 
 _PYTHON_PACKAGE = os.path.join(_SRC_DIR, "MAYA_STUKACH")
 # C++ plugin: distributive layout first (plug-ins/ next to this script),
@@ -171,7 +187,7 @@ def _add_shelf_button():
     cmds.shelfButton(
         parent=custom,
         label="STUKACH",
-        annotation="STUKACH v1.3.0 — mesh validation (hot-reload)",
+        annotation="STUKACH v%s — mesh validation (hot-reload)" % _VERSION,
         image=icon,
         image1=icon,
         command=cmd,
@@ -204,7 +220,7 @@ def _stukach_shelf_guard():
             icon = "commandButton.png"
         cmd = %s
         cmds.shelfButton(parent="Custom", label="STUKACH",
-                         annotation="STUKACH v1.3.0 — mesh validation (hot-reload)",
+                         annotation="STUKACH v__STUKACH_VERSION__ — mesh validation (hot-reload)",
                          image=icon, image1=icon, command=cmd, sourceType="python")
     except Exception:
         pass
@@ -220,7 +236,7 @@ except Exception:
 def _patch_user_setup(cmd, results):
     """Вшить shelf-guard в userSetup.py (замена блока по маркерам)."""
     us_path = os.path.join(_SCRIPTS_DIR, "userSetup.py")
-    guard = _GUARD_TEMPLATE % repr(cmd)
+    guard = _GUARD_TEMPLATE.replace("__STUKACH_VERSION__", _VERSION) % repr(cmd)
     try:
         if os.path.exists(us_path):
             with open(us_path, "r", encoding="utf-8") as f:
@@ -292,7 +308,7 @@ def install():
         results.append("Dependencies: pip failed (install manually: mayapy -m pip install numpy scipy)")
 
     # Report
-    msg = "STUKACH v1.3.0 installed!\n\n" + "\n".join("  " + r for r in results)
+    msg = ("STUKACH v%s installed!\n\n" % _VERSION) + "\n".join("  " + r for r in results)
     cmds.confirmDialog(title="STUKACH Installer", message=msg, button=["OK"])
     print("[STUKACH] " + msg.replace("\n", " | "))
 

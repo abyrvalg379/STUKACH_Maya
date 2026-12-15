@@ -142,7 +142,8 @@ class SnapshotCheck(BaseCheck):
         raise NotImplementedError
 
 
-_ELEM_FMT = {"face": ".f[%d]", "edge": ".e[%d]", "vert": ".vtx[%d]"}
+_ELEM_FMT = {"face": ".f[%d]", "edge": ".e[%d]", "vert": ".vtx[%d]",
+             "minority": ".f[%d]"}
 
 
 def _absorb(check, snap, finding):
@@ -150,8 +151,9 @@ def _absorb(check, snap, finding):
     if finding is None:
         return
     check._count = finding.count
-    check._bad_components = [
-        snap.shape + _ELEM_FMT[t] % i for (t, i) in finding.elements]
+    comps = [snap.shape + _ELEM_FMT.get(t, ".f[%d]") % i
+             for (t, i) in finding.elements]
+    check._bad_components = list(dict.fromkeys(comps))
     if finding.metric:
         check.metric_text = finding.metric
 
@@ -357,34 +359,27 @@ class OriginAtZero(BaseCheck):
 
 # ─── UV ───────────────────────────────────────────────────────────────────────
 
-class UVSingleSet(BaseCheck):
+class UVSingleSet(SnapshotCheck):
     """Mesh must have exactly one UV set."""
     severity = "WARNING"
 
-    def run(self, dag_path: om.MDagPath) -> None:
-        self.reset()
-        mesh = _get_mesh_fn(dag_path)
-        sets = mesh.getUVSetNames()
-        n = len(sets)
-        if n != 1:
-            self._count = n
-            self.metric_text = f"{n} UV sets: {', '.join(sets)}"
+    def run_snapshot(self, snap):
+        _absorb(self, snap, _core.checks.uv.check_uv_single_set(snap, expected=1))
 
 
-class UVUDIMReady(BaseCheck):
-    """All UV coordinates must be in [0..10] × [0..10] UDIM range."""
+class UVUDIMReady(SnapshotCheck):
+    """All UV coordinates must be in [0..10] x [0..10] UDIM range."""
     severity = "INFO"
 
-    def run(self, dag_path: om.MDagPath) -> None:
-        self.reset()
-        mesh = _get_mesh_fn(dag_path)
-        shape = mesh.fullPathName()
-        uv_sets = mesh.getUVSetNames()
-        if not uv_sets:
-            return
-        us, vs = mesh.getUVs(uv_sets[0])
+    def run_snapshot(self, snap):
+        coords = set()
+        for uvs in snap.face_uvs:
+            if uvs is None:
+                continue
+            for i in range(0, len(uvs) - 1, 2):
+                coords.add((round(uvs[i], 9), round(uvs[i + 1], 9)))
         bad_count = sum(
-            1 for u, v in zip(us, vs)
+            1 for u, v in coords
             if not (0.0 <= u <= 10.0 and 0.0 <= v <= 10.0)
         )
         if bad_count:
@@ -392,98 +387,20 @@ class UVUDIMReady(BaseCheck):
             self.metric_text = f"{bad_count} UV coords outside UDIM range"
 
 
-class UVUDIMBounds(BaseCheck):
+class UVUDIMBounds(SnapshotCheck):
     """UV islands must not cross UDIM tile boundaries."""
     severity = "BLOCKER"
 
-    def run(self, dag_path: om.MDagPath) -> None:
-        self.reset()
-        mesh = _get_mesh_fn(dag_path)
-        shape = mesh.fullPathName()
-        uv_sets = mesh.getUVSetNames()
-        if not uv_sets:
-            return
-
-        n_polys = mesh.numPolygons
-        sdp = _shape_dag(dag_path)
-        it = om.MItMeshPolygon(sdp)
-        bad_faces = []
-
-        while not it.isDone():
-            uvs = it.getUVs(uvSet=uv_sets[0])
-            us, vs = uvs[0], uvs[1]
-            if not us:
-                it.next()
-                continue
-            # Check if polygon spans multiple UDIM tiles
-            tiles = set(
-                (int(math.floor(u)), int(math.floor(v)))
-                for u, v in zip(us, vs)
-                if 0.0 <= u <= 10.0 and 0.0 <= v <= 10.0
-            )
-            if len(tiles) > 1:
-                bad_faces.append(f"{shape}.f[{it.index()}]")
-            it.next()
-
-        self._count = len(bad_faces)
-        self._bad_components = bad_faces
+    def run_snapshot(self, snap):
+        _absorb(self, snap, _core.checks.uv.check_uv_udim_bounds(snap))
 
 
-class UVMaterialUDIM(BaseCheck):
+class UVMaterialUDIM(SnapshotCheck):
     """Each UDIM tile must not contain UV shells from different materials."""
     severity = "BLOCKER"
 
-    def run(self, dag_path: om.MDagPath) -> None:
-        self.reset()
-        mesh = _get_mesh_fn(dag_path)
-        shape = mesh.fullPathName()
-        uv_sets = mesh.getUVSetNames()
-        if not uv_sets:
-            return
-
-        sdp = _shape_dag(dag_path)
-        it = om.MItMeshPolygon(sdp)
-
-        # tile → set of shader indices
-        tile_shaders: dict = {}
-        # tile → list of face indices
-        tile_faces: dict = {}
-
-        # Get per-face shader assignment
-        shaders_arr, face_shader_idx = mesh.getConnectedShaders(0)
-
-        while not it.isDone():
-            fi = it.index()
-            uvs = it.getUVs(uvSet=uv_sets[0])
-            us, vs = uvs[0], uvs[1]
-            if not us:
-                it.next()
-                continue
-            u_avg = sum(us) / len(us)
-            v_avg = sum(vs) / len(vs)
-            tile = (int(math.floor(u_avg)), int(math.floor(v_avg)))
-            shader_idx = face_shader_idx[fi] if fi < len(face_shader_idx) else -1
-
-            if tile not in tile_shaders:
-                tile_shaders[tile] = set()
-                tile_faces[tile] = []
-            tile_shaders[tile].add(shader_idx)
-            tile_faces[tile].append(fi)
-            it.next()
-
-        bad_tiles = {t for t, s in tile_shaders.items() if len(s) > 1}
-        bad_faces = []
-        for tile in bad_tiles:
-            for fi in tile_faces[tile]:
-                bad_faces.append(f"{shape}.f[{fi}]")
-
-        self._count = len(bad_tiles)
-        self._bad_components = bad_faces
-        if bad_tiles:
-            names = ", ".join(
-                f"UDIM {1001 + t[0] + t[1] * 10}" for t in sorted(bad_tiles)[:3]
-            )
-            self.metric_text = f"{self._count} tile(s) ({names})"
+    def run_snapshot(self, snap):
+        _absorb(self, snap, _core.checks.uv.check_uv_material_udim(snap))
 
 
 # ─── NAMING ───────────────────────────────────────────────────────────────────
@@ -826,690 +743,97 @@ class MissingTextures(BaseCheck):
             self.metric_text = f"missing: {', '.join(missing[:3])}" + (f" +{len(missing)-3}" if len(missing) > 3 else "")
 
 
-# ─── UV: helpers (Union-Find island detection, 2D geometry) ────────────────────
+# ─── UV (snapshot-driven, core 0.13.8) ──────────────────────────────────────────
 
-def _mesh_uv_np(mesh_fn: om.MFnMesh, uv_set: str = None) -> "tuple":
-    """Return (u_array, v_array, poly_vertices, uv_counts, uv_ids) for UV analysis.
-
-    u_array / v_array : flat UV coord arrays (indexed by uv_id)
-    poly_vertices     : flat per-face-vertex mesh-vertex ids (built per-polygon,
-                        because MFnMesh.getPolygonVertices requires a polygonId in API 2.0)
-    uv_counts         : verts per face (from getAssignedUVs)
-    uv_ids            : per-face-vertex UV id (from getAssignedUVs)
-    """
-    if uv_set is None:
-        uv_set = mesh_fn.currentUVSetName()
-    u_arr, v_arr = mesh_fn.getUVs(uvSet=uv_set)
-    uv_counts, uv_ids = mesh_fn.getAssignedUVs(uvSet=uv_set)
-    uv_counts = list(uv_counts)
-    uv_ids = list(uv_ids)
-    # Build flat poly_verts by iterating polygons (API 2.0 has no bulk accessor).
-    # uv_counts[i] may differ from len(getPolygonVertices(i)) when UV seams
-    # split face-vertices — clamp to uv_counts to stay in sync.
-    poly_verts: list = []
-    n_polys = len(uv_counts)
-    for fi in range(n_polys):
-        verts = mesh_fn.getPolygonVertices(fi)
-        n = uv_counts[fi]
-        for k in range(min(n, len(verts))):
-            poly_verts.append(int(verts[k]))
-    return u_arr, v_arr, poly_verts, uv_counts, uv_ids
+def _maya_linear_scale() -> float:
+    """Maya scene linear unit -> meters (for core texel density)."""
+    scale_map = {"meter": 1.0, "centimeter": 0.01, "millimeter": 0.001,
+                 "inch": 0.0254, "foot": 0.3048, "yard": 0.9144}
+    try:
+        linear = cmds.currentUnit(query=True, linear=True)
+        return scale_map.get(linear, 1.0)
+    except Exception:
+        return 1.0
 
 
-def _uv_island_membership(poly_verts, u_arr, v_arr, uv_counts, uv_ids) -> "list":
-    """Union-Find UV island detection. Returns poly_to_island list[int].
-
-    Two polygons share an island iff they share a mesh edge whose UV coords
-    match at both endpoints (within 6 decimals). Pure Python, Maya-API-free.
-    """
-    n_polys = len(uv_counts)
-    if n_polys == 0:
-        return []
-    # Per-face-vertex offset table
-    fv_start = [0] * n_polys
-    acc = 0
-    for i in range(n_polys):
-        fv_start[i] = acc
-        acc += uv_counts[i]
-
-    # round each face-vertex UV to 6 decimals (key stability)
-    uv_keys = []
-    for i in range(len(uv_ids)):
-        u = round(u_arr[uv_ids[i]], 6) if uv_ids[i] < len(u_arr) else 0.0
-        v = round(v_arr[uv_ids[i]], 6) if uv_ids[i] < len(v_arr) else 0.0
-        uv_keys.append((u, v))
-
-    parent = list(range(n_polys))
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    from collections import defaultdict
-    edge_map = defaultdict(list)
-    for pi in range(n_polys):
-        lt = uv_counts[pi]
-        ls = fv_start[pi]
-        for k in range(lt):
-            li0 = ls + k
-            li1 = ls + (k + 1) % lt
-            v0 = poly_verts[li0]
-            v1 = poly_verts[li1]
-            u0 = uv_keys[li0]
-            u1 = uv_keys[li1]
-            key = (v0, v1) if v0 < v1 else (v1, v0)
-            val = (pi, u0, u1) if v0 < v1 else (pi, u1, u0)
-            edge_map[key].append(val)
-
-    for entries in edge_map.values():
-        for a in range(len(entries)):
-            for b in range(a + 1, len(entries)):
-                pa, ua0, ua1 = entries[a]
-                pb, ub0, ub1 = entries[b]
-                if ua0 == ub0 and ua1 == ub1:
-                    ra, rb = find(pa), find(pb)
-                    if ra != rb:
-                        parent[ra] = rb
-
-    root_to_idx = {}
-    poly_to_island = [0] * n_polys
-    for pi in range(n_polys):
-        r = find(pi)
-        if r not in root_to_idx:
-            root_to_idx[r] = len(root_to_idx)
-        poly_to_island[pi] = root_to_idx[r]
-    return poly_to_island
-
-
-def _mesh_triangles(shape_dag: om.MDagPath) -> "tuple":
-    """Return (tri_face_ids, tri_vert_ids) — fan triangulation per polygon.
-
-    tri_face_ids : list[int] — source polygon index per triangle
-    tri_vert_ids : list[(v0, v1, v2)] — vertex ids per triangle
-    Takes a shape dag_path (API 2.0 iterators need a dag path, not MObject).
-    """
-    it = om.MItMeshPolygon(shape_dag)
-    tri_face_ids = []
-    tri_vert_ids = []
-    while not it.isDone():
-        fi = it.index()
-        verts = it.getVertices()   # MIntArray
-        n = len(verts)
-        if n < 3:
-            it.next(); continue
-        v0 = int(verts[0])
-        for k in range(1, n - 1):
-            tri_face_ids.append(fi)
-            tri_vert_ids.append((v0, int(verts[k]), int(verts[k + 1])))
-        it.next()
-    return tri_face_ids, tri_vert_ids
-
-
-# ─── UV: uv_overlap ───────────────────────────────────────────────────────────
-
-_UV_OVERLAP_MAX_TRIS = 30_000
-
-
-def _uv_point_in_tri_strict(p, a, b, c) -> bool:
-    def cross(o, u, v):
-        return (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
-    eps = 1e-9
-    d1, d2, d3 = cross(a, b, p), cross(b, c, p), cross(c, a, p)
-    return (d1 > eps and d2 > eps and d3 > eps) or (d1 < -eps and d2 < -eps and d3 < -eps)
-
-
-def _seg_intersect_2d(p1, p2, p3, p4) -> bool:
-    def cross2d(a, b):
-        return a[0] * b[1] - a[1] * b[0]
-    rx, ry = p2[0] - p1[0], p2[1] - p1[1]
-    sx, sy = p4[0] - p3[0], p4[1] - p3[1]
-    rxs = cross2d((rx, ry), (sx, sy))
-    if abs(rxs) < 1e-10:
-        return False
-    qpx, qpy = p3[0] - p1[0], p3[1] - p1[1]
-    t = cross2d((qpx, qpy), (sx, sy)) / rxs
-    u = cross2d((qpx, qpy), (rx, ry)) / rxs
-    eps = 1e-9
-    return eps < t < 1.0 - eps and eps < u < 1.0 - eps
-
-
-def _uv_tris_truly_overlap(t1, t2) -> bool:
-    a1, b1, c1 = t1
-    a2, b2, c2 = t2
-    for p in (a1, b1, c1):
-        if _uv_point_in_tri_strict(p, a2, b2, c2):
-            return True
-    for p in (a2, b2, c2):
-        if _uv_point_in_tri_strict(p, a1, b1, c1):
-            return True
-    mid1 = ((a1[0] + b1[0] + c1[0]) / 3, (a1[1] + b1[1] + c1[1]) / 3)
-    if _uv_point_in_tri_strict(mid1, a2, b2, c2):
-        return True
-    mid2 = ((a2[0] + b2[0] + c2[0]) / 3, (a2[1] + b2[1] + c2[1]) / 3)
-    if _uv_point_in_tri_strict(mid2, a1, b1, c1):
-        return True
-    edges1 = ((a1, b1), (b1, c1), (c1, a1))
-    edges2 = ((a2, b2), (b2, c2), (c2, a2))
-    for e1 in edges1:
-        for e2 in edges2:
-            if _seg_intersect_2d(e1[0], e1[1], e2[0], e2[1]):
-                return True
-    return False
-
-
-class UVOverlap(BaseCheck):
-    """Overlapping UV triangles within the same island.
-    4-stage pipeline: island membership → 2D grid broad-phase → AABB → exact test.
-    """
+class UVOverlap(SnapshotCheck):
+    """Overlapping UV triangles from different islands (core uv_overlap)."""
     severity = "BLOCKER"
 
-    def run(self, dag_path: om.MDagPath) -> None:
-        self.reset()
-        sdp = _shape_dag(dag_path)
-        mesh = om.MFnMesh(sdp)
-        shape = mesh.fullPathName()
-        u_arr, v_arr, poly_verts, uv_counts, uv_ids = _mesh_uv_np(mesh)
-        n_polys = mesh.numPolygons
-        if n_polys == 0:
-            return
-        # Guard: poly_verts length must match uv_ids length
-        if len(poly_verts) < len(uv_ids):
-            uv_ids = uv_ids[:len(poly_verts)]
-        tri_face_ids, tri_vert_ids = _mesh_triangles(sdp)
-        n_tris = len(tri_face_ids)
-        if n_tris == 0 or n_tris > _UV_OVERLAP_MAX_TRIS:
-            return
-
-        # Guard: skip if UV count mismatch (mesh with partial UVs)
-        if len(u_arr) == 0 or len(uv_ids) == 0:
-            return
-
-        # Resolve UV per triangle vertex
-        tri_uvs = []       # list[((u0,v0),(u1,v1),(u2,v2))]
-        tri_src_idx = []   # maps tri_uvs index → tri_face_ids index
-        for idx, (v0, v1, v2) in enumerate(tri_vert_ids):
-            fi = tri_face_ids[idx]
-            try:
-                li0 = _poly_vert_local_index(mesh, fi, v0)
-                li1 = _poly_vert_local_index(mesh, fi, v1)
-                li2 = _poly_vert_local_index(mesh, fi, v2)
-                uva = mesh.getPolygonUV(fi, li0)
-                uvb = mesh.getPolygonUV(fi, li1)
-                uvc = mesh.getPolygonUV(fi, li2)
-            except Exception:
-                continue
-            tri_uvs.append((uva, uvb, uvc))
-            tri_src_idx.append(idx)
-
-        poly_to_island = _uv_island_membership(poly_verts, u_arr, v_arr, uv_counts, uv_ids)
-
-        # AABB per triangle
-        u_min = [min(t[0][0], t[1][0], t[2][0]) for t in tri_uvs]
-        v_min = [min(t[0][1], t[1][1], t[2][1]) for t in tri_uvs]
-        u_max = [max(t[0][0], t[1][0], t[2][0]) for t in tri_uvs]
-        v_max = [max(t[0][1], t[1][1], t[2][1]) for t in tri_uvs]
-
-        # 2D grid broad-phase (128x128)
-        # Use len(tri_uvs) not n_tris — some UVs may have failed to resolve
-        n_valid = len(tri_uvs)
-        GRID = 128
-        u_lo, u_hi = (min(u_min) if u_min else 0), (max(u_max) if u_max else 0)
-        v_lo, v_hi = (min(v_min) if v_min else 0), (max(v_max) if v_max else 0)
-        span_u = u_hi - u_lo
-        span_v = v_hi - v_lo
-
-        candidates = set()
-        if span_u < 1e-12 or span_v < 1e-12:
-            # Degenerate UV — skip exhaustive O(n^2) which would freeze Maya
-            pass
-        else:
-            inv_u = (GRID - 1) / span_u
-            inv_v = (GRID - 1) / span_v
-            grid = {}
-            for i in range(n_valid):
-                gx0 = int((u_min[i] - u_lo) * inv_u)
-                gx1 = int((u_max[i] - u_lo) * inv_u)
-                gy0 = int((v_min[i] - v_lo) * inv_v)
-                gy1 = int((v_max[i] - v_lo) * inv_v)
-                for gx in range(gx0, gx1 + 1):
-                    for gy in range(gy0, gy1 + 1):
-                        key = gx * GRID + gy
-                        grid.setdefault(key, []).append(i)
-            for cell in grid.values():
-                if len(cell) < 2:
-                    continue
-                for a in range(len(cell)):
-                    for b in range(a + 1, len(cell)):
-                        i, j = cell[a], cell[b]
-                        # Map back to original face ids via tri_src_idx
-                        fi_i = tri_face_ids[tri_src_idx[i]]
-                        fi_j = tri_face_ids[tri_src_idx[j]]
-                        if fi_i == fi_j:
-                            continue
-                        if fi_i < len(poly_to_island) and fi_j < len(poly_to_island) and \
-                           poly_to_island[fi_i] == poly_to_island[fi_j]:
-                            continue
-                        candidates.add((i, j) if i < j else (j, i))
-
-        flagged_polys = set()
-        for i, j in candidates:
-            if (u_max[i] < u_min[j] or u_max[j] < u_min[i] or
-                    v_max[i] < v_min[j] or v_max[j] < v_min[i]):
-                continue
-            if _uv_tris_truly_overlap(tri_uvs[i], tri_uvs[j]):
-                flagged_polys.add(tri_face_ids[tri_src_idx[i]])
-                flagged_polys.add(tri_face_ids[tri_src_idx[j]])
-
-        self._bad_components = [f"{shape}.f[{fi}]" for fi in sorted(flagged_polys)]
-        self._count = len(flagged_polys)
+    def run_snapshot(self, snap):
+        _absorb(self, snap, _core.checks.uv.check_uv_overlap(snap))
 
 
-_pvl_cache: dict = {}   # ponytail: module-level cache, cleared per run
-
-
-def _poly_vert_local_index(mesh_fn: om.MFnMesh, fi: int, global_vi: int) -> int:
-    """Return the local (0..n-1) index of global_vi within polygon fi.
-
-    Caches the full poly→verts mapping per mesh so repeated calls within
-    one checker run don't re-scan getPolygonVertices each time.
-    """
-    mesh_id = id(mesh_fn)
-    cache = _pvl_cache.get(mesh_id)
-    if cache is None:
-        n = mesh_fn.numPolygons
-        cache = [mesh_fn.getPolygonVertices(pi) for pi in range(n)]
-        _pvl_cache[mesh_id] = cache
-    verts = cache[fi]
-    for li, gv in enumerate(verts):
-        if int(gv) == global_vi:
-            return li
-    return 0
-
-
-def _clear_pvl_cache() -> None:
-    """Call between major operations to free the poly-vert cache."""
-    _pvl_cache.clear()
-
-
-# ─── UV: uv_stretch ───────────────────────────────────────────────────────────
-
-_UV_STRETCH_DEFAULT_THRESHOLD = 0.5   # radians (~28°)
+_UV_STRETCH_DEFAULT_THRESHOLD = 0.5   # radians (~28 degrees)
 _UV_STRETCH_MAX_POLYS = 100_000
 
 
-class UVStretch(BaseCheck):
-    """Faces where the UV corner angle differs from the mesh corner angle beyond threshold.
-
-    ZenUV-style stretch detection. Vectorized via numpy.
-    """
+class UVStretch(SnapshotCheck):
+    """Faces whose UV corner angle differs from the mesh corner angle."""
     severity = "WARNING"
 
-    def run(self, dag_path: om.MDagPath) -> None:
-        self.reset()
-        sdp = _shape_dag(dag_path)
-        mesh = om.MFnMesh(sdp)
-        shape = mesh.fullPathName()
-        n_polys = mesh.numPolygons
-        if n_polys == 0 or n_polys > _UV_STRETCH_MAX_POLYS:
+    def run_snapshot(self, snap):
+        if not snap.face_verts or len(snap.face_verts) > _UV_STRETCH_MAX_POLYS:
             return
-        import numpy as np
-
-        threshold = _UV_STRETCH_DEFAULT_THRESHOLD
-
-        # Build per-face-vertex arrays: mesh verts, UV coords
-        u_arr, v_arr, poly_verts, uv_counts, uv_ids = _mesh_uv_np(mesh)
-        n_fv = len(poly_verts)
-        if n_fv == 0:
-            return
-
-        # Resolve world coords per face-vertex
-        world_pts = mesh.getPoints(om.MSpace.kWorld)
-        n_verts = len(world_pts)
-        fv_co = np.empty((n_fv, 3), dtype=np.float64)
-        for i in range(n_fv):
-            vi = poly_verts[i]
-            if 0 <= vi < n_verts:
-                p = world_pts[vi]
-                fv_co[i] = (p.x, p.y, p.z)
-            else:
-                fv_co[i] = (0.0, 0.0, 0.0)  # fallback for invalid index
-
-        # UV per face-vertex
-        fv_uv = np.empty((n_fv, 2), dtype=np.float64)
-        for i in range(n_fv):
-            uid = uv_ids[i] if i < len(uv_ids) else 0
-            fv_uv[i] = (u_arr[uid] if uid < len(u_arr) else 0.0,
-                        v_arr[uid] if uid < len(v_arr) else 0.0)
-
-        # Per-poly start offsets
-        fv_start = [0] * n_polys
-        acc = 0
-        for i in range(n_polys):
-            fv_start[i] = acc
-            acc += uv_counts[i]
-
-        # ring-wrap next/prev within each polygon
-        # Guard: if uv_counts doesn't match poly_verts (e.g. multi-UV-set mesh),
-        # clamp to n_fv to prevent index-out-of-bounds.
-        total_fv_from_counts = sum(uv_counts)
-        if total_fv_from_counts > n_fv:
-            # Truncate uv_counts to match poly_verts length
-            acc = 0
-            for i in range(n_polys):
-                remaining = n_fv - acc
-                if uv_counts[i] > remaining:
-                    uv_counts[i] = remaining
-                acc += uv_counts[i]
-                if acc >= n_fv:
-                    uv_counts = uv_counts[:i + 1]
-                    n_polys = i + 1
-                    break
-
-        loop_next = np.empty(n_fv, dtype=np.int64)
-        loop_prev = np.empty(n_fv, dtype=np.int64)
-        poly_id = np.empty(n_fv, dtype=np.int64)
-        for pi in range(n_polys):
-            ls = fv_start[pi]
-            lt = uv_counts[pi]
-            for k in range(lt):
-                li = ls + k
-                if li >= n_fv:
-                    break
-                poly_id[li] = pi
-                loop_next[li] = ls + (k + 1) % lt
-                loop_prev[li] = ls + (k + lt - 1) % lt
-
-        # 3D corner angle
-        cur = fv_co
-        nxt = fv_co[loop_next]
-        prv = fv_co[loop_prev]
-        e0 = nxt - cur
-        e1 = prv - cur
-        mag0 = np.sqrt((e0 * e0).sum(axis=1))
-        mag1 = np.sqrt((e1 * e1).sum(axis=1))
-        valid_3d = (mag0 > 1e-10) & (mag1 > 1e-10)
-        denom3 = np.where(valid_3d, mag0 * mag1, 1.0)
-        cos3 = np.clip((e0 * e1).sum(axis=1) / denom3, -1.0, 1.0)
-        mesh_angle = np.arccos(np.where(valid_3d, cos3, 0.0))
-
-        # UV corner angle
-        cu = fv_uv
-        nu = fv_uv[loop_next]
-        pu = fv_uv[loop_prev]
-        ax = nu[:, 0] - cu[:, 0]; ay = nu[:, 1] - cu[:, 1]
-        bx = pu[:, 0] - cu[:, 0]; by = pu[:, 1] - cu[:, 1]
-        mag_a = np.sqrt(ax * ax + ay * ay)
-        mag_b = np.sqrt(bx * bx + by * by)
-        valid_uv = (mag_a > 1e-10) & (mag_b > 1e-10)
-        denomU = np.where(valid_uv, mag_a * mag_b, 1.0)
-        cosU = np.clip((ax * bx + ay * by) / denomU, -1.0, 1.0)
-        uv_angle = np.arccos(np.where(valid_uv, cosU, 0.0))
-
-        stretched = valid_3d & valid_uv & (np.abs(mesh_angle - uv_angle) > threshold)
-
-        bad_face_mask = np.zeros(n_polys, dtype=bool)
-        np.bitwise_or.at(bad_face_mask, poly_id, stretched)
-        bad_faces = np.where(bad_face_mask)[0]
-
-        self._bad_components = [f"{shape}.f[{int(fi)}]" for fi in bad_faces]
-        self._count = len(bad_faces)
+        _absorb(self, snap, _core.checks.uv.check_uv_stretch(
+            snap, threshold=_UV_STRETCH_DEFAULT_THRESHOLD))
 
 
-# ─── UV: uv_texel_density ─────────────────────────────────────────────────────
-
-class UVTexelDensity(BaseCheck):
+class UVTexelDensity(SnapshotCheck):
     """Texel density (px/cm). INFO; count=1 if a target is set and out of tolerance."""
     severity = "INFO"
     _TD_TEX_SIZE = 2048
     _TD_TARGET = 0.0
     _TD_TOLERANCE = 0.20
 
-    def run(self, dag_path: om.MDagPath) -> None:
-        self.reset()
-        sdp = _shape_dag(dag_path)
-        mesh = om.MFnMesh(sdp)
-        shape = mesh.fullPathName()
-        import numpy as np
-        import math
-
-        u_arr, v_arr, poly_verts, uv_counts, uv_ids = _mesh_uv_np(mesh)
-        tri_face_ids, tri_vert_ids = _mesh_triangles(sdp)
-        n_tris = len(tri_face_ids)
-        if n_tris == 0:
-            return
-
-        # UV area per triangle (2D cross product)
-        uv_area = 0.0
-        world_area = 0.0
-        world_pts = mesh.getPoints(om.MSpace.kWorld)
-        for (v0, v1, v2), fi in zip(tri_vert_ids, tri_face_ids):
-            try:
-                li0 = _poly_vert_local_index(mesh, fi, v0)
-                li1 = _poly_vert_local_index(mesh, fi, v1)
-                li2 = _poly_vert_local_index(mesh, fi, v2)
-                a = mesh.getPolygonUV(fi, li0)
-                b = mesh.getPolygonUV(fi, li1)
-                c = mesh.getPolygonUV(fi, li2)
-            except Exception:
-                continue
-            # UV area
-            au = b[0] - a[0]; av = b[1] - a[1]
-            bu = c[0] - a[0]; bv = c[1] - a[1]
-            uv_area += abs(au * bv - av * bu) * 0.5
-            # World area
-            p0 = world_pts[v0]; p1 = world_pts[v1]; p2 = world_pts[v2]
-            e1 = (p1.x - p0.x, p1.y - p0.y, p1.z - p0.z)
-            e2 = (p2.x - p0.x, p2.y - p0.y, p2.z - p0.z)
-            cx = e1[1] * e2[2] - e1[2] * e2[1]
-            cy = e1[2] * e2[0] - e1[0] * e2[2]
-            cz = e1[0] * e2[1] - e1[1] * e2[0]
-            world_area += math.sqrt(cx * cx + cy * cy + cz * cz) * 0.5
-
-        if world_area < 1e-10:
+    def run_snapshot(self, snap):
+        finding = _core.checks.uv.check_uv_texel_density(
+            snap, tex_size=self._TD_TEX_SIZE, target_td=self._TD_TARGET,
+            tolerance=self._TD_TOLERANCE, unit_scale=_maya_linear_scale())
+        if finding is None:
             self.metric_text = "TD: N/A"
             return
+        _absorb(self, snap, finding)
 
-        scale_length = 1.0
-        try:
-            linear = cmds.currentUnit(query=True, linear=True)
-            # Maya units → meters
-            scale_map = {"meter": 1.0, "centimeter": 0.01, "millimeter": 0.001,
-                         "inch": 0.0254, "foot": 0.3048, "yard": 0.9144}
-            scale_length = scale_map.get(linear, 1.0)
-        except Exception:
-            pass
-
-        density = (self._TD_TEX_SIZE * math.sqrt(uv_area)) / (math.sqrt(world_area) * 100.0 * scale_length)
-
-        if self._TD_TARGET > 0.0:
-            deviation = abs(density - self._TD_TARGET) / self._TD_TARGET
-            self._count = 1 if deviation > self._TD_TOLERANCE else 0
-        self.metric_text = (f"TD: {density:.2f} / {self._TD_TARGET:.2f} px/cm"
-                            if self._TD_TARGET > 0.0
-                            else f"TD: {density:.2f} px/cm")
-
-
-# ─── UV: uv_micro_shell ───────────────────────────────────────────────────────
 
 _MICRO_SHELL_ISLAND_AREA = 1e-5
-_MICRO_SHELL_UV_AREA = 1e-12
-_UV_MICRO_SHELL_MAX_POLYS = 50_000
 
 
-class UVMicroShell(BaseCheck):
-    """UV islands whose total area is below the micro-shell threshold (≈6px×6px @2048)."""
+class UVMicroShell(SnapshotCheck):
+    """UV islands whose total area is below the micro-shell threshold."""
     severity = "WARNING"
 
-    def run(self, dag_path: om.MDagPath) -> None:
-        self.reset()
-        sdp = _shape_dag(dag_path)
-        mesh = om.MFnMesh(sdp)
-        shape = mesh.fullPathName()
-        n_polys = mesh.numPolygons
-        if n_polys == 0:
-            return
-        import numpy as np
-
-        u_arr, v_arr, poly_verts, uv_counts, uv_ids = _mesh_uv_np(mesh)
-        tri_face_ids, tri_vert_ids = _mesh_triangles(sdp)
-
-        # Per-triangle UV area
-        tri_areas = np.zeros(len(tri_face_ids), dtype=np.float64)
-        tri_poly = np.array(tri_face_ids, dtype=np.int64)
-        for k, ((v0, v1, v2), fi) in enumerate(zip(tri_vert_ids, tri_face_ids)):
-            try:
-                a = mesh.getPolygonUV(fi, _poly_vert_local_index(mesh, fi, v0))
-                b = mesh.getPolygonUV(fi, _poly_vert_local_index(mesh, fi, v1))
-                c = mesh.getPolygonUV(fi, _poly_vert_local_index(mesh, fi, v2))
-            except Exception:
-                continue
-            au = b[0] - a[0]; av = b[1] - a[1]
-            bu = c[0] - a[0]; bv = c[1] - a[1]
-            tri_areas[k] = abs(au * bv - av * bu) * 0.5
-
-        if n_polys <= _UV_MICRO_SHELL_MAX_POLYS:
-            poly_to_island = _uv_island_membership(poly_verts, u_arr, v_arr, uv_counts, uv_ids)
-            if not poly_to_island:
-                return
-            n_islands = (max(poly_to_island) + 1) if poly_to_island else 0
-            # Aggregate per-triangle area into per-island totals: the bincount
-            # indices are the island of each triangle's source polygon.
-            tri_clipped = np.clip(tri_poly, 0, len(poly_to_island) - 1)
-            tri_island = np.array([poly_to_island[int(p)] for p in tri_clipped], dtype=np.int64)
-            island_area = np.bincount(tri_island, weights=tri_areas, minlength=n_islands)
-            micro_islands = set(int(i) for i in np.where(island_area < _MICRO_SHELL_ISLAND_AREA)[0])
-            if not micro_islands:
-                return
-            micro_polys = set(int(p) for p, isl in enumerate(poly_to_island) if isl in micro_islands)
-        else:
-            # Per-tri fallback
-            micro_mask = tri_areas < _MICRO_SHELL_UV_AREA
-            micro_polys = set(int(p) for p in tri_poly[micro_mask])
-
-        self._bad_components = [f"{shape}.f[{fi}]" for fi in sorted(micro_polys)]
-        self._count = len(micro_polys)
+    def run_snapshot(self, snap):
+        _absorb(self, snap, _core.checks.uv.check_uv_micro_shell(
+            snap, island_area=_MICRO_SHELL_ISLAND_AREA))
 
 
-# ─── UV: uv_padding (single-object shell-to-shell + tile-border) ───────────────
-#
-# NOTE: Blender's uv_padding is cross-object (run_global_uv_padding). For the
-# first Maya port we implement per-object shell-to-shell + tile-border, which
-# covers the common case. Cross-object can be layered on later via a registry.
-
-_UV_PADDING_MAX_POLYS = 30_000
+_UV_PADDING_MAX_POLYS = 50_000
 _UV_PADDING_SHELL_PX = 16
 _UV_PADDING_TILE_PX = 8
 _UV_PADDING_TEX_SIZE = 4096
 
 
-class UVPadding(BaseCheck):
+class UVPadding(SnapshotCheck):
     """UV islands closer than shell_px to another island, or tile_px to a UDIM border.
 
-    Per-object spatial-hash shell-to-shell + analytic tile-border check.
+    Snapshot-driven wrapper over the core scene-rule evaluator (single snapshot
+    batch keeps Maya's per-object verdict while sharing core semantics).
     Severity INFO.
     """
     severity = "INFO"
 
-    def run(self, dag_path: om.MDagPath) -> None:
-        self.reset()
-        sdp = _shape_dag(dag_path)
-        mesh = om.MFnMesh(sdp)
-        shape = mesh.fullPathName()
-        n_polys = mesh.numPolygons
-        if n_polys == 0 or n_polys > _UV_PADDING_MAX_POLYS:
-            return
-        import math
-
-        u_arr, v_arr, poly_verts, uv_counts, uv_ids = _mesh_uv_np(mesh)
-        poly_to_island = _uv_island_membership(poly_verts, u_arr, v_arr, uv_counts, uv_ids)
-        if not poly_to_island:
-            return
-        n_islands = (max(poly_to_island) + 1) if poly_to_island else 0
-
-        # Collect UV points per island + dominant UDIM tile per island (vote)
-        island_uvs = [[] for _ in range(n_islands)]
-        island_votes = [{} for _ in range(n_islands)]
-        fv_start = [0] * n_polys
-        acc = 0
-        for i in range(n_polys):
-            fv_start[i] = acc
-            acc += uv_counts[i]
-        for pi in range(n_polys):
-            isl = poly_to_island[pi]
-            ls = fv_start[pi]
-            lt = uv_counts[pi]
-            for k in range(lt):
-                uid = uv_ids[ls + k] if (ls + k) < len(uv_ids) else 0
-                u = u_arr[uid] if uid < len(u_arr) else 0.0
-                vv = v_arr[uid] if uid < len(v_arr) else 0.0
-                island_uvs[isl].append((u, vv))
-                tile = (int(math.floor(u)), int(math.floor(vv)))
-                island_votes[isl][tile] = island_votes[isl].get(tile, 0) + 1
-
-        island_tile = [max(v, key=v.__getitem__) if v else (0, 0) for v in island_votes]
-
-        shell_thr = _UV_PADDING_SHELL_PX / _UV_PADDING_TEX_SIZE
-        tile_thr = _UV_PADDING_TILE_PX / _UV_PADDING_TEX_SIZE
-        inv = 1.0 / max(shell_thr, 1e-9)
-        fl = math.floor
-
-        # Build spatial hash: cell -> list of (island, u, v)
-        grid_v = {}
-        for isl in range(n_islands):
-            for (u, vv) in island_uvs[isl]:
-                key = (int(fl(u * inv)), int(fl(vv * inv)))
-                grid_v.setdefault(key, []).append((isl, u, vv))
-
-        bad_shell = set()
-        bad_tile = set()
-        shell_thr_sq = shell_thr * shell_thr
-
-        # Shell-to-shell (only meaningful if >1 island)
-        if n_islands > 1:
-            for isl_a in range(n_islands):
-                if isl_a in bad_shell:
-                    continue
-                for (ua, va) in island_uvs[isl_a]:
-                    gx = int(fl(ua * inv)); gy = int(fl(va * inv))
-                    found = False
-                    for dx in (-1, 0, 1):
-                        for dy in (-1, 0, 1):
-                            cell = grid_v.get((gx + dx, gy + dy))
-                            if not cell:
-                                continue
-                            for (isl_b, ub, vb) in cell:
-                                if isl_b == isl_a:
-                                    continue
-                                d2 = (ua - ub) ** 2 + (va - vb) ** 2
-                                if d2 < shell_thr_sq:
-                                    bad_shell.add(isl_a)
-                                    bad_shell.add(isl_b)
-                                    found = True; break
-                            if found: break
-                        if found: break
-                    if found: break
-
-        # Tile-border (analytic distance to tile edge)
-        for isl in range(n_islands):
-            tu, tv = island_tile[isl]
-            if isl in bad_tile:
-                continue
-            for (u, vv) in island_uvs[isl]:
-                uf = u - tu; vf = vv - tv
-                du = uf if uf < 0.5 else 1.0 - uf
-                dv = vf if vf < 0.5 else 1.0 - vf
-                if du < tile_thr or dv < tile_thr:
-                    bad_tile.add(isl)
-                    break
-
-        bad_islands = bad_shell | bad_tile
-        if not bad_islands:
-            return
-        bad_polys = set(int(p) for p, isl in enumerate(poly_to_island) if isl in bad_islands)
-        self._bad_components = [f"{shape}.f[{fi}]" for fi in sorted(bad_polys)]
-        self._count = len(bad_islands)
+    def run_snapshot(self, snap):
+        findings, _stats = _core.checks.uv.check_uv_padding_scene(
+            {snap.node: snap},
+            tex_size=_UV_PADDING_TEX_SIZE,
+            shell_px=_UV_PADDING_SHELL_PX,
+            tile_px=_UV_PADDING_TILE_PX,
+            max_polys=_UV_PADDING_MAX_POLYS,
+        )
+        finding = findings.get(snap.node)
+        if finding is not None:
+            _absorb(self, snap, finding)
 
 
 # ─── Z-FIGHTING (ported from Blender) ────────────────────────────────────────

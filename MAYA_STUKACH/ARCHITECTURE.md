@@ -1,7 +1,7 @@
 # STUKACH for Maya
 
 Maya-версия аддона-валидатора STUKACH. Порт с Blender.
-**Maya 2022+ · Python 3.11 · PySide2/PySide6 · автор: Maksim Kovalev · версия 1.0.0**
+**Maya 2022+ · Python 3.11 · PySide2/PySide6 · автор: Maksim Kovalev · версия 1.3.0**
 
 ---
 
@@ -26,8 +26,10 @@ UV-чеков и duplicate_verts). Установка в Maya Python:
 | `core.py` | Классы чекеров (32 шт.) + `CHECK_TYPES` + `CHECK_CATEGORIES` + `check_scene_units()` |
 | `manager.py` | `MayaCheckObject` (per-object), `MayaCheck` (singleton manager, scriptJob callbacks, scope modes, active_check) |
 | `overlay.py` | Двухрежимный viewport overlay: single-check (per-face vertex colours) + overview (display layers) |
+| `snapshot.py` | Сборка `MeshSnapshot` для snapshot-чеков (геометрия, UV, материалы, world matrix) |
+| `sanitizer.py` | Маскировка имён сцены в копируемом Debug Info (public-safe) |
 | `ui.py` | Qt панель: `StukachPanel`, кнопки Show/Sel, scope selector, overlay toggle |
-| `__init__.py` | Точка входа: `import MAYA_STUKACH; MAYA_STUKACH.launch()` |
+| `__init__.py` | Точка входа: `import MAYA_STUKACH; MAYA_STUKACH.launch()`; единственный источник `__version__` |
 
 ### Вне пакета (рядом с установщиком `maya/`)
 
@@ -244,6 +246,10 @@ CHECK_CATEGORIES = {
 | `symmetry_z` | то же, axis=2 | INFO | numpy |
 
 ### UV (9)
+
+С версии 0.13.8 snapshot-ядро `stukach_core.checks.uv` — единственный расчётчик UV-чеков;
+`core.py` только передаёт снапшот и разворачивает `Finding` в компоненты Maya.
+`uv_udim_ready` — тонкий Maya-предикат по UV-координатам снапшота.
 
 | Чек | Механизм | Severity | numpy |
 |---|---|---|---|
